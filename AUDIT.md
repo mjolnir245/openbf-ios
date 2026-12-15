@@ -15,6 +15,7 @@ The private build has a different risk profile. It includes game content, includ
 In a trusted Git checkout, review the hook before enabling it. Git does not enable this hook in new clones automatically.
 
 ```sh
+chmod +x hooks/pre-commit
 git config --local core.hooksPath hooks
 git status --short
 git diff --cached --stat
