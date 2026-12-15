@@ -2,6 +2,10 @@
 
 Build an unofficial iPhone version of [OpenBF](https://github.com/sprucey149/openbf) on an Apple silicon Mac using your own licensed PC copy of **Star Wars Battlefront II (2005)**. Includes touch controls, controller support, Metal rendering and optional local multiplayer. There are no game files or ready-to-install apps here.
 
+**Experimental source preview.** Clean builds succeeded for the simulator and an unsigned iPhone target. Simulator installation and control tests timed out, so live play on this build remains unverified. See the [test results](AUDIT.md#build-verification) before starting.
+
+Download the source with **Code → Download ZIP**, extract it to a writable folder on your Mac and keep it separate from your game installation. If you report a problem, include your Xcode and iOS versions and the first error message. Remove personal paths and identifiers. Never attach game files or built apps.
+
 **Only want to play on Mac?** Follow the [upstream Mac instructions](https://github.com/sprucey149/openbf#readme). The iPhone steps below use a specific older version of OpenBF.
 
 ## 1. Prepare your copy

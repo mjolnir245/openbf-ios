@@ -33,4 +33,11 @@ The hook reads the Git index, including forced additions. The history option als
 - Tested the hook in an isolated repository. A forced archive path, binary content in a Swift file and a sample signing team setting all blocked the commit. Tested rejection of a missing archive and a truncated file.
 - Inspected local networking. Nearby uses unencrypted TCP and Bonjour, has no peer authentication and exchanges player inputs and JPEG views. Keep sessions on trusted local networks.
 
-Before public release, confirm rights to the original contributions and choose a license for them. Check the terms of the exact game edition and the project name. Neither owning the game nor passing the scanner establishes permission to distribute the game or guarantees protection against takedowns.
+## Build verification
+
+- Built the unsigned arm64 iPhone target and the arm64 simulator target with Xcode 27.2. Ran setup with an empty cache using an existing, privately generated OpenBF v0.1.0 desktop archive.
+- Compared the rebuilt pack with a local iPhone reference. All 29,738 entries matched after accounting for randomized Ogg stream serial numbers and their checksums.
+- Ran the Mac engine with both archives for 600 steps per scenario. The traces matched for Conquest on Mos Eisley, Hoth and Endor, Hero Assault on Mos Eisley and Space Assault on Space Hoth. An offscreen Mos Eisley frame also matched byte for byte.
+- Simulator installation timed out twice, including after a restart. The control test runner also timed out. These checks leave live iPhone gameplay, signing, touch controls and multiplayer unverified for this checkout.
+
+Review the terms of your game edition. This audit covers the source package only. It cannot establish rights to distribute any game content.
