@@ -1,0 +1,3219 @@
+diff --git a/engine/Cargo.lock b/engine/Cargo.lock
+index 32b43a0af945b3854c9f557712994b66aa4f07bf..beaf16d0b072d6bf7800ddcad04fc151915bcd5c 100644
+--- a/engine/Cargo.lock
++++ b/engine/Cargo.lock
+@@ -364,6 +364,8 @@ dependencies = [
+  "anyhow",
+  "cpal",
+  "kira",
++ "ogg",
++ "opus",
+  "pak",
+  "symphonia",
+ ]
+@@ -2924,12 +2926,53 @@ dependencies = [
+  "cc",
+ ]
+ 
++[[package]]
++name = "ogg"
++version = "0.9.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fdab8dcd8d4052eaacaf8fb07a3ccd9a6e26efadb42878a413c68fc4af1dee2b"
++dependencies = [
++ "byteorder",
++]
++
+ [[package]]
+ name = "once_cell"
+ version = "1.21.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+ 
++[[package]]
++name = "openbf_ios"
++version = "0.1.0"
++dependencies = [
++ "anyhow",
++ "audio",
++ "core",
++ "extensions",
++ "galactic",
++ "game",
++ "gilrs",
++ "glam",
++ "gltf",
++ "if-addrs",
++ "image",
++ "input",
++ "ktx2",
++ "manifest",
++ "net",
++ "pak",
++ "render",
++ "resvg",
++ "ron",
++ "serde",
++ "serde_json",
++ "ui",
++ "wgpu",
++ "winit",
++ "zstd",
++ "zune-jpeg",
++]
++
+ [[package]]
+ name = "openbf_vr"
+ version = "0.1.0"
+@@ -2967,6 +3010,25 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "opus"
++version = "0.4.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "33718946cc77d4032911d4efe03a66dbcbfbd2bb16c3da06aaeadcc637c32216"
++dependencies = [
++ "opusic-sys",
++]
++
++[[package]]
++name = "opusic-sys"
++version = "0.7.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
++dependencies = [
++ "cmake",
++ "pkg-config",
++]
++
+ [[package]]
+ name = "orbclient"
+ version = "0.3.55"
+diff --git a/engine/Cargo.toml b/engine/Cargo.toml
+index b688cee26c965f95b5d73352f4c5c3fd8a98d092..36ff0d35680e6760e08e5e6899a9709a6fd8bf16 100644
+--- a/engine/Cargo.toml
++++ b/engine/Cargo.toml
+@@ -13,6 +13,7 @@ members = [
+     "crates/ui",
+     "crates/net",
+     "crates/game",
++    "crates/ios",
+     "crates/launcher",
+     "crates/extensions",
+     "crates/openbf_vr",
+diff --git a/engine/crates/audio/Cargo.toml b/engine/crates/audio/Cargo.toml
+index 151701b198b8664be1f6ffcfd8b4492f5373b11d..e696f019511a48f6f49a011179b6bbab71fdf9b9 100644
+--- a/engine/crates/audio/Cargo.toml
++++ b/engine/crates/audio/Cargo.toml
+@@ -9,7 +9,7 @@ license.workspace = true
+ # (installed on the build box 2026-08-30); `--no-default-features` builds the
+ # silent no-op API on boxes without them.
+ default = ["backend"]
+-backend = ["dep:kira", "dep:symphonia", "dep:cpal"]
++backend = ["dep:kira", "dep:symphonia", "dep:cpal", "dep:opus", "dep:ogg"]
+ 
+ [dependencies]
+ kira = { workspace = true, optional = true }
+@@ -19,3 +19,6 @@ cpal = { version = "0.15", optional = true }
+ symphonia = { version = "0.5", default-features = false, optional = true }
+ anyhow = { workspace = true }
+ pak = { path = "../pak" }
++
++opus = { version = "0.4", optional = true }
++ogg = { version = "0.9", optional = true }
+diff --git a/engine/crates/audio/src/stream.rs b/engine/crates/audio/src/stream.rs
+index c4f9b8c2fde08b8c43727cdec06e6d5450a387b7..93e9032b23855f2ce2986fdc2ed0ebfca94f159e 100644
+--- a/engine/crates/audio/src/stream.rs
++++ b/engine/crates/audio/src/stream.rs
+@@ -17,6 +17,9 @@
+ use std::io::{Read, Seek, SeekFrom};
+ use std::path::PathBuf;
+ 
++#[cfg(feature = "backend")]
++mod mobile_opus;
++
+ /// Where a take's ADPCM lives and how to read it.
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct StreamTake {
+@@ -107,10 +110,12 @@ impl StreamTake {
+         self.frames() as f32 / self.frequency.max(1) as f32
+     }
+ 
+-    /// A locally restored lossless take (`manifest::restored_music_take`)
++    /// A locally restored take (`manifest::restored_music_take`)
+     /// rather than the retail ADPCM body: same cue timing, other bytes.
+     pub fn is_restored(&self) -> bool {
+-        self.path.extension().is_some_and(|ext| ext == "flac")
++        self.path
++            .extension()
++            .is_some_and(|ext| ext == "flac" || ext == "opus")
+     }
+ }
+ 
+@@ -363,6 +368,9 @@ pub fn restored_has_signal(take: &StreamTake) -> anyhow::Result<bool> {
+     );
+     #[cfg(feature = "backend")]
+     {
++        if take.path.extension().is_some_and(|ext| ext == "opus") {
++            return Ok(mobile_opus::MobileOpus::open(take)?.check()?);
++        }
+         restored_data(take)?;
+         let data = crate::decode(&take.path)?;
+         anyhow::ensure!(
+@@ -444,7 +452,7 @@ impl crate::Audio {
+         {
+             use kira::sound::streaming::StreamingSoundData;
+             let volume_db = crate::sane(volume_db, 1.0, 0.0).0;
+-            if take.is_restored() {
++            if take.path.extension().is_some_and(|ext| ext == "flac") {
+                 let mut data = restored_data(&take)?.volume(volume_db);
+                 if looping {
+                     data = data.loop_region(..);
+@@ -457,8 +465,12 @@ impl crate::Audio {
+                     inner: MusicHandle::Restored(inner),
+                 });
+             }
+-            let reader = TakeReader::open(take)?;
+-            let mut data = StreamingSoundData::from_decoder(TakeDecoder(reader)).volume(volume_db);
++            let mut data = if take.is_restored() {
++                StreamingSoundData::from_decoder(mobile_opus::MobileOpus::open(&take)?)
++            } else {
++                StreamingSoundData::from_decoder(TakeDecoder(TakeReader::open(take)?))
++            }
++            .volume(volume_db);
+             if looping {
+                 data = data.loop_region(..);
+             }
+diff --git a/engine/crates/audio/src/stream/mobile_opus.rs b/engine/crates/audio/src/stream/mobile_opus.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea8cd6d892de8b104c9c211e26108757e43ec898
+--- /dev/null
++++ b/engine/crates/audio/src/stream/mobile_opus.rs
+@@ -0,0 +1,139 @@
++//! Stereo Ogg Opus produced by Scripts/pack-music.py. Keep the cue length
++//! from the mission index, trimming encoder delay and the last packet's pad.
++use super::StreamTake;
++use kira::sound::streaming::Decoder;
++use kira::Frame;
++use ogg::PacketReader;
++use std::io::{self, Error, ErrorKind};
++
++const RATE: u32 = 48_000;
++
++pub(super) struct MobileOpus {
++    take: StreamTake,
++    packets: PacketReader<pak::Reader>,
++    codec: opus::Decoder,
++    skip: usize,
++    length: usize,
++    position: usize,
++}
++
++impl MobileOpus {
++    pub(super) fn open(take: &StreamTake) -> io::Result<Self> {
++        let mut packets = PacketReader::new(pak::open(&take.path)?);
++        let header = packets.read_packet_expected().map_err(Error::other)?.data;
++        if header.len() != 19
++            || !header.starts_with(b"OpusHead\x01\x02")
++            || header[18] != 0
++            || !packets
++                .read_packet_expected()
++                .map_err(Error::other)?
++                .data
++                .starts_with(b"OpusTags")
++            || take.frequency == 0
++        {
++            return Err(Error::new(
++                ErrorKind::InvalidData,
++                "invalid stereo Opus cue",
++            ));
++        }
++        let skip = u16::from_le_bytes([header[10], header[11]]) as usize;
++        let length = (take.frames() as u64 * u64::from(RATE) + u64::from(take.frequency / 2))
++            / u64::from(take.frequency);
++        Ok(Self {
++            take: take.clone(),
++            packets,
++            codec: opus::Decoder::new(RATE, opus::Channels::Stereo).map_err(Error::other)?,
++            skip,
++            length: length as usize,
++            position: 0,
++        })
++    }
++
++    pub(super) fn check(mut self) -> io::Result<bool> {
++        let mut signal = false;
++        while self.position < self.length {
++            for frame in self.decode()? {
++                signal |= frame.left != 0.0 || frame.right != 0.0;
++            }
++        }
++        Ok(signal)
++    }
++}
++
++impl Decoder for MobileOpus {
++    type Error = io::Error;
++    fn sample_rate(&self) -> u32 {
++        RATE
++    }
++    fn num_frames(&self) -> usize {
++        self.length
++    }
++
++    fn decode(&mut self) -> io::Result<Vec<Frame>> {
++        // The packer uses 20 ms packets.
++        let mut pcm = [0.0; 960 * 2];
++        while self.position < self.length {
++            let packet = self.packets.read_packet_expected().map_err(Error::other)?;
++            let frames = self
++                .codec
++                .decode_float(&packet.data, &mut pcm, false)
++                .map_err(Error::other)?;
++            let start = self.skip.min(frames);
++            self.skip -= start;
++            let count = (frames - start).min(self.length - self.position);
++            if count > 0 {
++                self.position += count;
++                return Ok(pcm[start * 2..(start + count) * 2]
++                    .chunks_exact(2)
++                    .map(|pair| Frame {
++                        left: pair[0],
++                        right: pair[1],
++                    })
++                    .collect());
++            }
++        }
++        Ok(Vec::new())
++    }
++
++    fn seek(&mut self, _index: usize) -> io::Result<usize> {
++        // Kira supports seeking earlier than requested. Whole-cue loops
++        // restart here with fresh codec state and pre-skip.
++        *self = Self::open(&self.take)?;
++        Ok(0)
++    }
++}
++
++#[cfg(test)]
++#[test]
++#[ignore = "run beside the iPhone pack with its cue list"]
++fn packed_mobile_music() {
++    use std::path::Path;
++    assert!(pak::mount(Path::new("assets_baked"), "assets_baked"));
++    let cues = std::fs::read_to_string(std::env::var_os("OPENBF_OPUS_CUES").unwrap()).unwrap();
++    assert!(!cues.is_empty());
++    for line in cues.lines() {
++        let mut fields = line.split_whitespace();
++        let path = fields.next().unwrap().into();
++        let mut number = || fields.next().unwrap().parse::<u32>().unwrap();
++        let take = StreamTake {
++            path,
++            offset: 0,
++            size: number() as usize,
++            format: number(),
++            channels: number(),
++            substreams: number(),
++            frequency: number(),
++            block_size: 4,
++            interleave: 4,
++        };
++        assert_eq!(take.frames(), number() as usize, "{:?}", take.path);
++        let mut decoder = MobileOpus::open(&take).unwrap();
++        let first = decoder.decode().unwrap();
++        assert!(!first.is_empty());
++        assert!(decoder.check().unwrap(), "{:?}", take.path);
++        let mut looped = MobileOpus::open(&take).unwrap();
++        looped.decode().unwrap();
++        assert_eq!(looped.seek(0).unwrap(), 0);
++        assert_eq!(first, looped.decode().unwrap());
++    }
++}
+diff --git a/engine/crates/core/src/sim/foot_lock.rs b/engine/crates/core/src/sim/foot_lock.rs
+index a8cc13c743a87198378ad23192622409604f0465..44e9d89288d9c303d0c79839d2a82df1f93d660c 100644
+--- a/engine/crates/core/src/sim/foot_lock.rs
++++ b/engine/crates/core/src/sim/foot_lock.rs
+@@ -109,6 +109,14 @@ impl Sim {
+         (free && foot_launcher(c)).then_some(h)
+     }
+ 
++    /// Preview a fresh lock press without changing the target cycle.
++    pub fn can_pick_foot_target(&self, slot: usize) -> bool {
++        if !self.foot_lock_rules() { return false; }
++        let Some(h) = self.foot_launcher_unit(slot) else { return false };
++        let ray = self.units[h.index as usize].aim_ray(self.ground_rules, self.views());
++        self.foot_pick(&FootLock::default(), h, ray).is_some()
++    }
++
+     /// Sight from the eye to the target, passing its own hull or building.
+     fn foot_clear(&self, p: &LockProbe, eye: Vec3) -> bool {
+         perception::los_seat(
+diff --git a/engine/crates/core/src/sim/guns/seat_switch.rs b/engine/crates/core/src/sim/guns/seat_switch.rs
+index c888c7fc8cadd868a15bad0b5662c88b61492156..bb0996dc76405acdce1466870cd0e394f266088b 100644
+--- a/engine/crates/core/src/sim/guns/seat_switch.rs
++++ b/engine/crates/core/src/sim/guns/seat_switch.rs
+@@ -6,7 +6,7 @@ impl Sim {
+         self.seat_in_direction(u, false)
+     }
+ 
+-    fn seat_in_direction(&self, u: UnitHandle, reverse: bool) -> Option<u8> {
++    pub fn seat_in_direction(&self, u: UnitHandle, reverse: bool) -> Option<u8> {
+         let unit = self.unit(u)?;
+         let m = unit.mount?;
+         let v = self.vehicle(m.vehicle)?;
+diff --git a/engine/crates/core/src/sim/mines.rs b/engine/crates/core/src/sim/mines.rs
+index 0278ec0c80fcaec65c88246e2704144c3aa453f0..517a9090898b113bd98284d5c142737d07c2f1af 100644
+--- a/engine/crates/core/src/sim/mines.rs
++++ b/engine/crates/core/src/sim/mines.rs
+@@ -43,7 +43,7 @@ impl Sim {
+         (pos, aim * speed + u.soldier.vel)
+     }
+ 
+-    pub(super) fn has_remote_items(&self, i: usize, weapon: usize) -> bool {
++    pub fn has_remote_items(&self, i: usize, weapon: usize) -> bool {
+         if self.weapon_classes[weapon].remote.is_some() {
+             return self.droid_of(self.handle(i), weapon).is_some();
+         }
+diff --git a/engine/crates/core/src/sim/ordnance.rs b/engine/crates/core/src/sim/ordnance.rs
+index f5b98fa97e30f339930624dfc7b9fd87cb26cdb1..f8395860b70ce0a9a4e0814d8fd2e907935e10dd 100644
+--- a/engine/crates/core/src/sim/ordnance.rs
++++ b/engine/crates/core/src/sim/ordnance.rs
+@@ -540,18 +540,21 @@ impl Sim {
+     /// Step channel 0 to its next slot: the weapon in the hands trades
+     /// places with the held one (§2.4; the same slot again does nothing).
+     pub(super) fn switch_channel0(&mut self, i: usize) {
++        if let Some(k) = self.next_channel0(i) {
++            self.take_channel0(i, k);
++        }
++    }
++
++    pub fn next_channel0(&self, i: usize) -> Option<usize> {
+         let u = &self.units[i];
+         let cur = u.weapon_slot;
+-        let next = u
++        u
+             .held
+             .iter()
+             .enumerate()
+             .filter(|(_, w)| w.channel == 0 && !self.weapon_locked(u, w.class))
+             .min_by_key(|(_, w)| (w.slot < cur, w.slot))
+-            .map(|(k, _)| k);
+-        if let Some(k) = next {
+-            self.take_channel0(i, k);
+-        }
++            .map(|(k, _)| k)
+     }
+ 
+     /// Held slot `k` goes into unit `i`'s hands, the weapon there into `k`.
+@@ -572,19 +575,8 @@ impl Sim {
+ 
+     /// Step channel 1 to its next slot (§2.4).
+     fn switch_channel1(&mut self, i: usize) {
+-        let u = &mut self.units[i];
+-        let Some(cur) = u.cur1.map(usize::from) else {
+-            return;
+-        };
+-        let slot = u.held[cur].slot;
+-        let next = u
+-            .held
+-            .iter()
+-            .enumerate()
+-            .filter(|(k, w)| w.channel == 1 && *k != cur)
+-            .min_by_key(|(_, w)| (w.slot < slot, w.slot))
+-            .map(|(k, _)| k);
+-        if let Some(k) = next {
++        if let (Some(cur), Some(k)) = (self.units[i].cur1.map(usize::from), self.next_channel1(i)) {
++            let u = &mut self.units[i];
+             u.held[cur].state.active = false;
+             u.held[k].state.active = true;
+             u.cur1 = Some(k as u8);
+@@ -594,6 +586,19 @@ impl Sim {
+         }
+     }
+ 
++    pub fn next_channel1(&self, i: usize) -> Option<usize> {
++        let u = &self.units[i];
++        let cur = usize::from(u.cur1?);
++        let slot = u.held[cur].slot;
++        u
++            .held
++            .iter()
++            .enumerate()
++            .filter(|(k, w)| w.channel == 1 && *k != cur)
++            .min_by_key(|(_, w)| (w.slot < slot, w.slot))
++            .map(|(k, _)| k)
++    }
++
+     /// One shot of weapon class `wc` from unit `i`, when that weapon throws:
+     /// spawn the grenade (§3.3) and say so. `false` for a weapon that fires
+     /// bolts — the caller's business.
+diff --git a/engine/crates/core/src/sim/seats.rs b/engine/crates/core/src/sim/seats.rs
+index e3ef878aede6ba51ca4574c3ec1552207786bc22..d619b9df2e64332f36c132b7d2a1065919eb3aa2 100644
+--- a/engine/crates/core/src/sim/seats.rs
++++ b/engine/crates/core/src/sim/seats.rs
+@@ -667,7 +667,7 @@ impl Sim {
+     /// may jump out (re-space-assault §10). In space modes passengers are held
+     /// too, a named deviation (no ground to land on);
+     /// measure: a PS2 space transport passenger pressing ACTION in flight.
+-    fn rider_held_in_flight(&self, u: UnitHandle) -> bool {
++    pub fn rider_held_in_flight(&self, u: UnitHandle) -> bool {
+         if self.ground_rules != crate::soldier::GroundRules::Bf2 {
+             return false;
+         }
+diff --git a/engine/crates/core/src/sim/state.rs b/engine/crates/core/src/sim/state.rs
+index 5f1e6c3c7f0486fee8b0a3f8f24e7d41cf5e716b..c87c5b247638d7d07815ac0da701daeb1db530ff 100644
+--- a/engine/crates/core/src/sim/state.rs
++++ b/engine/crates/core/src/sim/state.rs
+@@ -1512,7 +1512,7 @@ impl Sim {
+ 
+     /// Unit `i`'s (`infinite_ammo`, `no_reload`) cheats: a player's only,
+     /// on foot and in a seat (the PS2 asks for a human controller).
+-    pub(crate) fn ammo_cheats(&self, i: usize) -> (bool, bool) {
++    pub fn ammo_cheats(&self, i: usize) -> (bool, bool) {
+         let player = self.units[i].is_player;
+         let c = self.unit_cheats(i);
+         (player && c.infinite_ammo, player && c.no_reload)
+diff --git a/engine/crates/core/src/sim/tow.rs b/engine/crates/core/src/sim/tow.rs
+index 2820e9c9fe903d807dcf97fb0d6875f7ad323f95..02c8e076dc6ae4ad2b3812484865a6d72d3ed096 100644
+--- a/engine/crates/core/src/sim/tow.rs
++++ b/engine/crates/core/src/sim/tow.rs
+@@ -256,7 +256,7 @@ impl Sim {
+                 .is_some_and(|t| self.hostile(team, t))
+     }
+ 
+-    pub(crate) fn tow_seat_locked(&self, unit: UnitHandle) -> bool {
++    pub fn tow_seat_locked(&self, unit: UnitHandle) -> bool {
+         self.unit(unit).and_then(|u| u.mount).is_some_and(|mount| {
+             self.tow_cables
+                 .iter()
+diff --git a/engine/crates/game/src/campaign_runtime/dispatch.rs b/engine/crates/game/src/campaign_runtime/dispatch.rs
+index 42b0060d055cfe74d478e39b5be57ffadcfe4eef..9df29e6392c32b0673ebb812bd45d97f73cf6140 100644
+--- a/engine/crates/game/src/campaign_runtime/dispatch.rs
++++ b/engine/crates/game/src/campaign_runtime/dispatch.rs
+@@ -215,7 +215,13 @@ impl CampaignRuntime {
+                     ..
+                 } if amount > 0.0 => {
+                     let obj = match target {
+-                        core::projectile::Target::Station(s) => Some(Ud::Station(s)),
++                        // Rebuild pulses also drive the cutter effects. A wreck
++                        // only counts for one-shot repair handlers once it is live.
++                        core::projectile::Target::Station(s) => sim
++                            .stations
++                            .get(usize::from(s))
++                            .filter(|station| !station.destroyed)
++                            .map(|_| Ud::Station(s)),
+                         core::projectile::Target::Vehicle(v) => Some(Ud::Vehicle(v.index, v.gen)),
+                         _ => None,
+                     };
+diff --git a/engine/crates/game/src/campaign_runtime/tests/tutorial_geo.rs b/engine/crates/game/src/campaign_runtime/tests/tutorial_geo.rs
+index a5f51c49b2107b24337254baaa6d823f0c97804a..a7c219a2410e6ac0de54fe4d562bc8568c466be2 100644
+--- a/engine/crates/game/src/campaign_runtime/tests/tutorial_geo.rs
++++ b/engine/crates/game/src/campaign_runtime/tests/tutorial_geo.rs
+@@ -388,6 +388,15 @@ fn geo1c_engineer_completes_objective_6a_with_the_hero_in_the_roster() {
+         .iter()
+         .position(|c| c == "rep_inf_ep2_engineer")
+         .unwrap();
++    use core::sim::{buttons, PadState};
++    let mut db = crate::classdb::ClassDb::default();
++    for side in ["ingame", "rep"] {
++        db.load(&baked.join(format!("classes/bf2_{side}.ron")))
++            .unwrap();
++    }
++    let roster = crate::roster::ClassRoster::build(&db, "rep_inf_ep2_engineer", 0, None).unwrap();
++    // The lightweight campaign fixture normally gives every class a rifle.
++    walk.sim.classes[0][engineer] = roster.register(&mut walk.sim, &mut Vec::new());
+     walk.sim.players[0] = Some(walk.player);
+     let mut changed = false;
+     for _ in 0..(12 * core::TICK_HZ) {
+@@ -411,6 +420,59 @@ fn geo1c_engineer_completes_objective_6a_with_the_hero_in_the_roster() {
+     };
+     assert_eq!(state("level.geo1.objectives.campaign.6a"), Some(3));
+     assert_eq!(state("level.geo1.objectives.campaign.6"), Some(2));
++    let owner = walk.player;
++    let sim = &mut walk.sim;
++    let teams = team_classes(&def);
++    for (remaining, name) in [(2.0, "ammo_pad"), (1.0, "health_pad")] {
++        let i = rt.w.station_names.iter().position(|s| s == name).unwrap();
++        let station = sim.stations[i];
++        assert!(station.destroyed);
++        let mut partial = false;
++        for frame in 0..180 {
++            let u = sim.unit_mut(owner).unwrap();
++            u.soldier.pos = station.pos + Vec3::Z * 2.0;
++            let delta = station.sphere_centre - u.muzzle();
++            u.soldier.yaw = (-delta.x).atan2(-delta.z);
++            u.soldier.pitch = (delta.y / delta.length()).asin();
++            let wc = u.weapon_class;
++            let buttons = if sim.weapon_classes[wc].repair.is_some() {
++                buttons::FIRE | buttons::MOUSE_AIM
++            } else if frame % 2 == 0 {
++                buttons::SWITCH_WEAPON
++            } else {
++                0
++            };
++            sim.step(&[PadState {
++                buttons,
++                ..Default::default()
++            }]);
++            rt.step(
++                sim,
++                owner,
++                None,
++                &teams,
++                &BTreeMap::new(),
++                &[],
++                core::TICK_DT,
++            );
++            if !sim.stations[i].destroyed {
++                break;
++            }
++            if sim.stations[i].health.cur > 0.0 {
++                partial = true;
++                assert!(matches!(rt.interp.global("pad_count"), Value::Num(n) if n == remaining));
++            }
++        }
++        assert!(partial && !sim.stations[i].destroyed, "{name}");
++    }
++    for _ in 0..(5 * core::TICK_HZ) {
++        tick(&mut walk, &mut rt, &def);
++        rt.close_popup();
++    }
++    assert!(rt
++        .objectives()
++        .iter()
++        .any(|o| o.text == "level.geo1.objectives.campaign.6" && o.state == 3));
+     assert_eq!(
+         rt.errors().count(),
+         0,
+diff --git a/engine/crates/game/src/event_feed.rs b/engine/crates/game/src/event_feed.rs
+index 469395942c49389029e60edd6f5c8450c7a46a4b..617729eaefe134aaaeb5433c81372fb2505e084c 100644
+--- a/engine/crates/game/src/event_feed.rs
++++ b/engine/crates/game/src/event_feed.rs
+@@ -574,6 +574,9 @@ pub struct EventFeed {
+     /// The chevron edges the viewer's hits lit since the last
+     /// [`EventFeed::take_ambush`] (card HATK).
+     ambush: Vec<Edge>,
++    // Keep the latest incoming vector across simulation ticks between mobile frames.
++    #[cfg(target_os = "ios")]
++    pub flight_hit: Option<(core::vehicle::VehicleHandle, u64, glam::Vec3)>,
+     damage_flash: Option<(UnitHandle, u64, crate::hit_flash::Flash)>,
+     /// The viewer's last marked critical hit: its tick and the
+     /// victim's relation colour ([`EventFeed::hit_critical`]).
+@@ -641,6 +644,8 @@ impl EventFeed {
+             stations: self.stations.clone(),
+             out: Vec::new(),
+             ambush: Vec::new(),
++            #[cfg(target_os = "ios")]
++            flight_hit: None,
+             damage_flash: None,
+             critical: None,
+             body: None,
+@@ -687,6 +692,8 @@ impl EventFeed {
+             stations: _,
+             out: _,
+             ambush: _,
++            #[cfg(target_os = "ios")]
++            flight_hit: _,
+             damage_flash: _,
+             critical: _,
+             body: _,
+@@ -745,6 +752,8 @@ impl EventFeed {
+             space_tick: 0,
+             out: Vec::new(),
+             ambush: Vec::new(),
++            #[cfg(target_os = "ios")]
++            flight_hit: None,
+             damage_flash: None,
+             critical: None,
+             body: None,
+@@ -1437,6 +1446,12 @@ impl EventFeed {
+                     self.damage_flash = Some((viewer, tick, flash));
+                 }
+             }
++            #[cfg(target_os = "ios")]
++            if let Event::VehicleHit { vehicle, dir: Some(dir), .. } = *e {
++                if sim.unit(viewer).and_then(|u| u.mount).is_some_and(|m| m.vehicle == vehicle) {
++                    self.flight_hit = Some((vehicle, tick, -dir));
++                }
++            }
+             if let Some(edge) = ambush_edge(sim, viewer, e) {
+                 self.ambush.push(edge);
+             }
+diff --git a/engine/crates/game/src/kbm.rs b/engine/crates/game/src/kbm.rs
+index 816116a40e18e3b7b80f87820beef61f99a93bbd..aec41b92d192354b023456e29c48787814ed4bab 100644
+--- a/engine/crates/game/src/kbm.rs
++++ b/engine/crates/game/src/kbm.rs
+@@ -921,6 +921,18 @@ impl Kbm {
+         self.pick = None;
+     }
+ 
++    /// Preserve short touches until a simulation tick actually consumes them,
++    /// just like key presses that fall between frames.
++    #[cfg(target_os = "ios")]
++    pub fn latch_touch(&mut self, buttons: u32, yaw: f32, pitch: f32) {
++        self.taps |= buttons;
++        if yaw != 0.0 || pitch != 0.0 {
++            self.pending.0 += f64::from(yaw);
++            self.pending.1 += f64::from(if self.invert_y { -pitch } else { pitch });
++            self.mouse_aim = true;
++        }
++    }
++
+     pub fn drop_taps(&mut self) {
+         self.taps = 0;
+         self.pick = None;
+diff --git a/engine/crates/game/src/main.rs b/engine/crates/game/src/main.rs
+index 9b97e9c24edda4bf2b2a9d8fd039bcaeddbebb71..3176015ec787517506d7e45b6e2dd2c6ca34ac22 100644
+--- a/engine/crates/game/src/main.rs
++++ b/engine/crates/game/src/main.rs
+@@ -213,6 +213,8 @@
+ //!   OPENBF_HARD_SHADOWS=0          use the previous shadow mode in headless walk replays
+ // Test code may use f32::max/min; the sim may not (clippy.toml, LAN_MULTIPLAYER.md §7).
+ #![cfg_attr(test, allow(clippy::disallowed_methods))]
++// iOS links this file as a static library. The desktop CLI is unreachable there.
++#![cfg_attr(target_os = "ios", allow(dead_code))]
+ 
+ // Split by queue SPL2 (2026-09-23, a pure move). This file keeps the CLI:
+ // `main`, the flag parsers, and `ViewerArgs` and `BattleSetup`, which every
+diff --git a/engine/crates/game/src/main/windowed.rs b/engine/crates/game/src/main/windowed.rs
+index 50db0f5c3268b8d5ac7353671bdcbc333a9c2c43..912fc9875d873299a5b22fb439e10b374b081608 100644
+--- a/engine/crates/game/src/main/windowed.rs
++++ b/engine/crates/game/src/main/windowed.rs
+@@ -8,6 +8,9 @@
+ mod display;
+ #[path = "windowed/events.rs"]
+ mod events;
++#[cfg(target_os = "ios")]
++#[path = "windowed/mobile.rs"]
++mod mobile;
+ #[path = "windowed/split.rs"]
+ // `pub(crate)`: the detailed bench draws its split frames with `render_views`.
+ pub(crate) mod split;
+@@ -899,6 +902,8 @@ struct App {
+     /// declared before `window` so it goes first.
+     idle: Option<idle::IdleInhibit>,
+     window: Option<Arc<winit::window::Window>>,
++    #[cfg(target_os = "ios")]
++    touch: mobile::TouchState,
+     data_dir: PathBuf,
+     display_ext_meta: Option<(String, String)>,
+     early_display: Option<Box<dyn extensions::runtime::EarlyDisplayContext>>,
+@@ -985,6 +990,10 @@ fn quit_at() -> Option<u64> {
+ 
+ /// Open gilrs through `input::open_gilrs` and log how each pad resolved.
+ fn open_pads(mapping: &input::Mapping) -> (Option<gilrs::Gilrs>, Option<String>) {
++    if cfg!(target_os = "ios") {
++        // UIKit supplies the primary pad. The desktop driver has no iOS backend.
++        return (None, None);
++    }
+     match input::open_gilrs() {
+         Ok(g) => {
+             let w = input::log_pads_with(&g, mapping, &input::ActivePad::default());
+@@ -1228,6 +1237,8 @@ impl App {
+             cheats,
+             idle: None,
+             window: None,
++            #[cfg(target_os = "ios")]
++            touch: Default::default(),
+             data_dir: extensions::profile::discover_data_dir(),
+             display_ext_meta: None,
+             early_display: None,
+@@ -1901,11 +1912,11 @@ impl App {
+             );
+         }
+         let notice = &mut self.load_notice;
+-        if let (true, Some(r), Some(overlay), Some(window)) =
++        if let (true, Some(r), Some(overlay), window) =
+             (paint, &mut self.renderer, &mut self.overlay, &self.window)
+         {
+             let now = std::time::Instant::now();
+-            let paint = overlay.begin(window, |ctx| {
++            let paint = overlay.begin_surface(window.as_deref(), r.size(), |ctx| {
+                 l.display
+                     .draw(ctx, &l.map_name, time, frame.as_ref(), prompt);
+                 notice.draw(ctx, now, game::session_log::path());
+@@ -3023,6 +3034,11 @@ impl App {
+         now |= game::kbm::menu_bits(held, shell);
+         let tapped = std::mem::take(&mut self.keys_tapped);
+         let tapped = game::kbm::menu_bits(if keyboard_drives { tapped } else { 0 }, shell);
++        #[cfg(target_os = "ios")]
++        let tapped = {
++            now |= self.touch.held_menu;
++            tapped | std::mem::take(&mut self.touch.tapped_menu)
++        };
+         let keys_now = game::kbm::menu_bits(held, shell);
+         self.key_menu_edges = game::kbm::menu_edges(keys_now, self.prev_key_menu, tapped, false);
+         self.prev_key_menu = keys_now;
+@@ -3083,6 +3099,10 @@ impl App {
+     /// otherwise the fixed [`input::STICK_FULL`] keeps vehicle, flyer and
+     /// space input as it was.
+     fn sample_pad(&mut self, look: f32, learned: bool) -> PadState {
++        #[cfg(target_os = "ios")]
++        if self.gilrs.is_none() {
++            return self.touch.pad(look);
++        }
+         let Some(g) = &mut self.gilrs else {
+             self.gameplay_stick.select(None);
+             self.stick_range.reset();
+@@ -3243,6 +3263,10 @@ fn shell_app(
+ ) -> Result<(winit::event_loop::EventLoop<()>, App)> {
+     let event_loop = winit::event_loop::EventLoop::new()?;
+     event_loop.set_control_flow(winit::event_loop::ControlFlow::Poll);
++    Ok((event_loop, shell_state(assets_dir, missions_dir)))
++}
++
++fn shell_state(assets_dir: PathBuf, missions_dir: PathBuf) -> App {
+     let profile_store = std::env::var_os("OPENBF_PROFILE")
+         .is_none()
+         .then(|| game::profile::Store::new(game::profile::data_dir()));
+@@ -3297,7 +3321,7 @@ fn shell_app(
+     app.frame_profile = frame_profile;
+     app.autopilot = autopilot;
+     app.quit_at = quit_at;
+-    Ok((event_loop, app))
++    app
+ }
+ 
+ #[path = "windowed/tests.rs"]
+diff --git a/engine/crates/game/src/main/windowed/events.rs b/engine/crates/game/src/main/windowed/events.rs
+index 92a9837ad2bb03ebc564fe5fbf38e6665aa0eb12..96763a6e8c25581532a8683767f1b28dbbe6f5a8 100644
+--- a/engine/crates/game/src/main/windowed/events.rs
++++ b/engine/crates/game/src/main/windowed/events.rs
+@@ -344,6 +344,18 @@ impl winit::application::ApplicationHandler for App {
+             }
+         }
+         self.mouse_window_event(&event);
++        self.frame_event(Some(event_loop), event);
++    }
++}
++
++impl App {
++    // UIKit drives this same loop from a display link, without a desktop event loop.
++    pub(super) fn frame_event(
++        &mut self,
++        event_loop: Option<&winit::event_loop::ActiveEventLoop>,
++        event: winit::event::WindowEvent,
++    ) {
++        use winit::event::WindowEvent;
+         match event {
+             WindowEvent::Focused(false) => {
+                 self.rumble_effect = None;
+@@ -430,7 +442,7 @@ impl winit::application::ApplicationHandler for App {
+             WindowEvent::RedrawRequested => {
+                 if let Err(error) = self.begin_display_ext_frame() {
+                     self.failure = Some(error);
+-                    event_loop.exit();
++                    if let Some(el) = event_loop { el.exit(); }
+                     return;
+                 }
+                 // A scale change without a resize shows at its next frame.
+@@ -926,6 +938,10 @@ impl winit::application::ApplicationHandler for App {
+                                             ext.seat_sticks(&super::xr::sim_view(walk), pad, look)
+                                         });
+                                     let pad = match controls {
++                                        #[cfg(target_os = "ios")]
++                                        Some(_) if self.gilrs.is_none() => self.kbm.flyer_pad(
++                                            super::mobile::flight_axes(pad),
++                                        ),
+                                         Some(_) => self.kbm.flyer_pad(
+                                             self.walk
+                                                 .as_ref()
+@@ -2501,7 +2517,7 @@ impl winit::application::ApplicationHandler for App {
+                         draws.truncate(base_draws);
+                         if let Err(error) = result {
+                             self.failure = Some(error);
+-                            event_loop.exit();
++                            if let Some(el) = event_loop { el.exit(); }
+                             return;
+                         }
+                         true
+@@ -2774,7 +2790,7 @@ impl winit::application::ApplicationHandler for App {
+                         };
+                         if let Err(error) = ext.set_reticle(r, &view, point, paint) {
+                             self.failure = Some(error);
+-                            event_loop.exit();
++                            if let Some(el) = event_loop { el.exit(); }
+                             return;
+                         }
+                     }
+@@ -2792,15 +2808,26 @@ impl winit::application::ApplicationHandler for App {
+                     self.tiers
+                         .set_tier(game::graphics_tier::active_tier(&self.profile.settings));
+                     let cap = game::graphics_tier::look_for(&self.profile.settings, 0).world_cap;
++                    // UIKit chooses a world-only ceiling. Keep the HUD at output
++                    // resolution and the simulation at its normal fixed tick.
++                    #[cfg(target_os = "ios")]
++                    let cap = cap.min(match self.touch.power_level {
++                        1 => 0.65,
++                        2 => 0.60,
++                        3 => 0.50,
++                        _ => 1.0,
++                    });
+                     self.governor.set_top(cap);
+                     let budget = (in_battle && auto).then(|| {
+                         let window = &self.window;
+                         *self.dyn_res_budget_ms.get_or_insert_with(|| {
+                             game::dyn_res::display_budget_ms(
+-                                window
++                                if cfg!(target_os = "ios") {
++                                    Some(30_000)
++                                } else { window
+                                     .as_ref()
+                                     .and_then(|w| w.current_monitor())
+-                                    .and_then(|m| m.refresh_rate_millihertz()),
++                                    .and_then(|m| m.refresh_rate_millihertz()) },
+                             )
+                         })
+                     });
+@@ -2955,7 +2982,7 @@ impl winit::application::ApplicationHandler for App {
+                             .collect(),
+                     };
+                     let result = match (&mut self.overlay, &self.window, hud) {
+-                        (Some(overlay), Some(window), Some(model)) => {
++                        (Some(overlay), window, Some(model)) => {
+                             let mut clicked: Vec<ui::menu::MenuAction> = Vec::new();
+                             // Each away view's lost-controller notice, painted in its cell's
+                             // HUD pass (`SplitUi::lost`) with the button glyphs.
+@@ -3020,7 +3047,7 @@ impl winit::application::ApplicationHandler for App {
+                                         .map_or(String::new(), |n| format!(" · {n}"))
+                                 )
+                             });
+-                            let paint = overlay.begin(window, |ctx| {
++                            let paint = overlay.begin_surface(window.as_deref(), r.size(), |ctx| {
+                                 for (cell, text) in &waiting {
+                                     game::split_ui::draw_waiting_line(ctx, *cell, text);
+                                 }
+diff --git a/engine/crates/game/src/main/windowed/front.rs b/engine/crates/game/src/main/windowed/front.rs
+index 64e2ae09f0aa1bd506aff08de408ffc1180933ce..a67e358a3b0eae7274ef8ba9709da4d0930fafbb 100644
+--- a/engine/crates/game/src/main/windowed/front.rs
++++ b/engine/crates/game/src/main/windowed/front.rs
+@@ -75,7 +75,7 @@ pub(super) struct FrontShell {
+     /// The Galactic Conquest screens' animations (their value stacks' and
+     /// each seat's view-only menu's).
+     gc_anims: ui::shell_ps2::galactic::GcAnimations,
+-    sounds: Option<game::sounds::SoundLib>,
++    pub(super) sounds: Option<game::sounds::SoundLib>,
+     pub(super) music: Option<audio::MusicVoice>,
+     /// Synced audio track for an active cutscene in `cutscenes`.
+     pub(super) movie_audio: Option<(String, audio::Shot)>,
+@@ -151,6 +151,22 @@ impl FrontShell {
+         self.view = None;
+     }
+ 
++    #[cfg(target_os = "ios")]
++    pub(super) fn phone_page(&self) -> u32 {
++        use ui::shell_ps2::Page;
++        if self.picker.is_some() || self.save_name.is_some() {
++            13
++        } else if !self.cutscenes.is_empty() || self.menus.page == Page::Credits {
++            16
++        } else if self.ia_open && self.settings.is_none() {
++            14
++        } else if self.menus.page == Page::Title {
++            0
++        } else {
++            1
++        }
++    }
++
+     pub(super) fn new(assets_dir: &std::path::Path) -> Self {
+         let movie = game::shell_movie::ShellMovie::load(assets_dir);
+         if movie.is_none() {
+@@ -853,13 +869,13 @@ impl App {
+                 let done = left || front.credits.as_mut().is_none_or(|c| c.advance(dt));
+                 let mut failed = false;
+                 if !done {
+-                    if let (Some(r), Some(overlay), Some(window), Some(crawl)) = (
++                    if let (Some(r), Some(overlay), window, Some(crawl)) = (
+                         &mut self.renderer,
+                         &mut self.overlay,
+                         &self.window,
+                         front.credits.as_mut(),
+                     ) {
+-                        let paint = overlay.begin(window, |ctx| crawl.draw(ctx));
++                        let paint = overlay.begin_surface(window.as_deref(), r.size(), |ctx| crawl.draw(ctx));
+                         if let Err(error) = r.render_with_overlay(
+                             &Camera::default(),
+                             &[],
+@@ -1459,7 +1475,7 @@ impl App {
+                 front.menus.on_page = 0.0;
+             }
+         }
+-        if let (Some(r), Some(overlay), Some(window)) =
++        if let (Some(r), Some(overlay), window) =
+             (&mut self.renderer, &mut self.overlay, &self.window)
+         {
+             let (w, h) = r.size();
+@@ -1514,7 +1530,7 @@ impl App {
+             let name_edit = &mut front.name_edit;
+             let mut mp_draw = None;
+             let mut name_done = None;
+-            let paint = overlay.begin(window, |ctx| {
++            let paint = overlay.begin_surface(window.as_deref(), r.size(), |ctx| {
+                 if let Some(page) = mp.as_mut() {
+                     mp_draw = Some(super::lobby::draw_mp(ctx, page));
+                 }
+diff --git a/engine/crates/game/src/main/windowed/lan.rs b/engine/crates/game/src/main/windowed/lan.rs
+index fb6d1aa14c9bf5795fe44b6c75d37128addaad0a..cf4dbeb374a5c2acd6463cdc779d09a0e52a38a3 100644
+--- a/engine/crates/game/src/main/windowed/lan.rs
++++ b/engine/crates/game/src/main/windowed/lan.rs
+@@ -2021,7 +2021,7 @@ impl App {
+             self.init_shell();
+             return Ok(());
+         }
+-        if let (Some(r), Some(overlay), Some(window)) =
++        if let (Some(r), Some(overlay), window) =
+             (&mut self.renderer, &mut self.overlay, &self.window)
+         {
+             let guests = self
+@@ -2035,7 +2035,7 @@ impl App {
+                         .collect::<Vec<_>>()
+                 })
+                 .unwrap_or_default();
+-            let paint = overlay.begin(window, |ctx| {
++            let paint = overlay.begin_surface(window.as_deref(), r.size(), |ctx| {
+                 ui::egui::CentralPanel::default().show(ctx, |ui| {
+                     ui.vertical_centered(|ui| {
+                         ui.add_space(120.0);
+diff --git a/engine/crates/game/src/main/windowed/lobby.rs b/engine/crates/game/src/main/windowed/lobby.rs
+index 874fcf55f983d91938f459b27552f0280206ed8c..f2291fc7984580ed799ab776e67231ab02e4eb98 100644
+--- a/engine/crates/game/src/main/windowed/lobby.rs
++++ b/engine/crates/game/src/main/windowed/lobby.rs
+@@ -1587,7 +1587,7 @@ impl App {
+         let mut kicked = None;
+         let mut over_panel = false;
+         let mut nav = n.lobby.roster_nav;
+-        if let (Some(r), Some(overlay), Some(window)) =
++        if let (Some(r), Some(overlay), window) =
+             (&mut self.renderer, &mut self.overlay, &self.window)
+         {
+             let (w, h) = r.size();
+@@ -1603,7 +1603,7 @@ impl App {
+                     }
+                 }
+             }
+-            let paint = overlay.begin(window, |ctx| {
++            let paint = overlay.begin_surface(window.as_deref(), r.size(), |ctx| {
+                 if let Some(t) = &status {
+                     ui::lobby::draw_status(ctx, t);
+                 }
+diff --git a/engine/crates/game/src/main/windowed/mobile.rs b/engine/crates/game/src/main/windowed/mobile.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..20b12f161992e037f014f0e17e3d77ac90858d51
+--- /dev/null
++++ b/engine/crates/game/src/main/windowed/mobile.rs
+@@ -0,0 +1,737 @@
++//! UIKit owns the scenes and the lifetime of a single CAMetalLayer. The iOS
++//! engine thread owns this App, its input state, Metal resources and audio.
++//! All exported functions are called serially on that thread. See App/Engine.h.
++
++use super::{shell_state, App, CloseReason, Screen};
++use anyhow::{ensure, Result};
++use core::sim::{buttons, PadState, SpawnStage, LOOK_SCALE};
++use core::soldier::Stance;
++use std::cell::RefCell;
++use std::ffi::{c_char, c_void, CString};
++use std::panic::{catch_unwind, AssertUnwindSafe};
++use std::path::Path;
++use std::time::Instant;
++use ui::menu::ControlContext;
++use winit::event::WindowEvent;
++
++#[repr(C)]
++#[derive(Clone, Copy, Default)]
++struct FrameInput {
++    width: u32,
++    height: u32,
++    held: u32,
++    tapped: u32,
++    held_menu: u32,
++    tapped_menu: u32,
++    move_x: f32,
++    move_y: f32,
++    aim_x: f32,
++    aim_y: f32,
++    yaw: f32,
++    pitch: f32,
++    pointer_x: f32,
++    pointer_y: f32,
++    scroll: f32,
++    flags: u32,
++    quick_match: u32,
++}
++
++#[repr(C)]
++#[derive(Default)]
++struct Status {
++    tick: u64,
++    screen: u32,
++    flags: u32,
++    clip: i32,
++    reserve: i32,
++    secondary: i32,
++    weapon: u32,
++    secondary_slot: u32,
++    shots: u32,
++    health: f32,
++    x: f32,
++    y: f32,
++    z: f32,
++    yaw: f32,
++    pitch: f32,
++    controls: u32,
++    control_seat: u32,
++    primary_action: u8,
++    secondary_action: u8,
++    next_action: u8,
++    reload_action: u8,
++    use_action: u8,
++    stance_action: u8,
++    jump_action: u8,
++    zoom_action: u8,
++    deploy_name: [u8; 32],
++}
++
++#[path = "touch_actions.rs"]
++mod touch_actions;
++
++const _: () = {
++    assert!(std::mem::size_of::<FrameInput>() == 68);
++    assert!(std::mem::size_of::<Status>() == 112);
++};
++
++#[derive(Default)]
++pub(super) struct TouchState {
++    pub(super) held_menu: u32,
++    pub(super) power_level: u32,
++    pub(super) tapped_menu: u32,
++    sticks: [f32; 4],
++    held: u32,
++    guests: [FrameInput; 3],
++    release_pointer: Option<[f32; 2]>,
++}
++
++// The render thread owns one session. Keep the seat count through loading,
++// pauses and disconnects, then release it when the playlist returns to shell.
++thread_local! {
++    static PLAYERS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
++}
++
++pub(super) fn phone_players() -> Option<usize> {
++    Some(PLAYERS.get()).filter(|n| *n > 1)
++}
++
++// UIKit supplies roll/throttle on the left and turn/pitch on the right.
++// Undo the normal look scale without the physical controller's axis swap.
++pub(super) fn flight_axes(pad: PadState) -> PadState {
++    input::FlightControls::Classic.map_hover_sticks(pad)
++}
++
++impl TouchState {
++    pub(super) fn guest_menu(&self, seat: usize) -> u32 {
++        self.guests[seat - 1].tapped_menu
++    }
++
++    pub(super) fn seat_pad(&self, seat: usize, look: f32) -> PadState {
++        if seat == 0 {
++            return self.pad(look);
++        }
++        let g = self.guests[seat - 1];
++        let mut pad = TouchState {
++            sticks: [g.move_x, g.move_y, g.aim_x, g.aim_y],
++            held: (g.held | g.tapped) & 0x3f3f_ffff,
++            ..Default::default()
++        }
++        .pad(look);
++        pad.mx = PadState::quantize_look(g.yaw.into());
++        pad.my = PadState::quantize_look(g.pitch.into());
++        if pad.mx != 0 || pad.my != 0 {
++            pad.buttons |= buttons::MOUSE_AIM;
++        }
++        pad
++    }
++
++    pub(super) fn pad(&self, look: f32) -> PadState {
++        // Radial dead zones are already applied in points in the touch view.
++        let [lx, ly, rx, ry] = self.sticks;
++        PadState {
++            lx: PadState::quantize(lx),
++            ly: PadState::quantize(ly),
++            rx: PadState::quantize(rx * LOOK_SCALE * look),
++            ry: PadState::quantize(ry * LOOK_SCALE * look),
++            buttons: self.held,
++            ..Default::default()
++        }
++    }
++}
++
++impl App {
++    fn mobile_open(layer: *mut c_void, width: u32, height: u32) -> Result<Box<Self>> {
++        ensure!(
++            !layer.is_null() && width > 0 && height > 0,
++            "Missing Metal surface"
++        );
++        let assets = Path::new("assets_baked");
++        let missions = Path::new("missions");
++        pak::mount(assets, "assets_baked");
++        pak::mount(missions, "missions");
++        ensure!(
++            pak::is_file(&assets.join("common_bf2/hud/1playerhud.ron"))
++                && pak::is_file(&missions.join("tat2_con.ron")),
++            "Game data is missing. Rebuild the iPhone app with your local openbf.pak."
++        );
++        let data = game::profile::data_dir();
++        std::fs::create_dir_all(&data)?;
++        let store = game::profile::Store::new(data.clone());
++        // Make a usable default on first launch without overwriting an existing profile.
++        let _ = store.for_direct_launch()?;
++        let mut app = Box::new(shell_state(assets.into(), missions.into()));
++        app.data_dir = data;
++        app.focused = true;
++        app.display.forced = true;
++        // SAFETY: GameSession keeps its view alive until bf_close returns.
++        let renderer = unsafe { render::Renderer::new_iphone(layer, width, height)? };
++        let overlay =
++            ui::overlay::EguiOverlay::headless(renderer.device(), renderer.surface_format());
++        let face = game::hud_feed::menu_face(assets);
++        ui::typography::face::install(overlay.ctx(), &face);
++        app.renderer = Some(renderer);
++        app.overlay = Some(overlay);
++        app.begin_shell();
++        app.last = Instant::now();
++        println!(
++            "iOS ready: Metal {width}x{height}, audio={}",
++            app.audio.is_some()
++        );
++        Ok(app)
++    }
++
++    fn reset_touch(&mut self) {
++        self.touch = TouchState::default();
++        self.keys_held = 0;
++        self.keys_tapped = 0;
++        self.prev_menu_buttons = 0;
++        self.prev_key_menu = 0;
++        self.kbm.release_keys();
++        self.kbm.clear_look();
++        self.shell_pointer.clear();
++        if let Some(overlay) = &mut self.overlay {
++            overlay.set_controller_pointer(None);
++        }
++        self.sprint_latch = Default::default();
++    }
++
++    fn mobile_suspend(&mut self) -> Result<()> {
++        self.reset_touch();
++        if self.walk.is_some() && !self.frozen() && self.netplay.is_none() {
++            self.paused = true;
++            self.pause_menu.reset();
++            game::pause::hold_for_resume(&mut self.resume_gate);
++        }
++        if let Some(audio) = &mut self.audio {
++            audio.set_game_paused(true);
++        }
++        if self.profile.persists() {
++            self.profile.save()?;
++        }
++        if let Some(renderer) = &self.renderer {
++            renderer.wait_idle()?;
++        }
++        self.focused = false;
++        Ok(())
++    }
++
++    fn quick_match(&mut self, number: u32) -> Result<()> {
++        use ui::shell::{Game, Launch, Mode};
++        if self.screen != Screen::Shell || self.mobile_screen() != 0 {
++            return Ok(());
++        }
++        let (key, label, mode) = match number {
++            1 => ("tat2", "Mos Eisley", Mode::Con),
++            2 => ("bf2_hot1", "Hoth", Mode::Con),
++            3 => ("bf2_end1", "Endor", Mode::Con),
++            4 => ("bf2_spa8", "Space Hoth", Mode::Assault),
++            5 => ("tat2", "Mos Eisley", Mode::Eli),
++            _ => return Ok(()),
++        };
++        let profile = game::profile::Store::new(self.data_dir.clone()).for_direct_launch()?;
++        self.profile = profile;
++        self.kbm.follow(&self.profile.settings);
++        self.refresh_context_bindings();
++        self.reset_touch();
++        let launch = Launch {
++            key: key.into(),
++            label: label.into(),
++            game: Game::Bf2,
++            mode,
++            armies: ["all".into(), "imp".into()],
++            era: Some("gcw".into()),
++        };
++        let mut session = ui::shell::SessionOptions::default();
++        session.difficulty = game::shell_ia::ia_level(self.profile.settings.difficulty);
++        self.start_playlist(vec![launch], session);
++        Ok(())
++    }
++
++    fn mobile_frame(
++        &mut self,
++        input: FrameInput,
++        guests: &[FrameInput],
++        players: usize,
++    ) -> Result<Status> {
++        if !self.focused {
++            self.last = Instant::now();
++            self.focused = true;
++        }
++        if let Some(renderer) = &mut self.renderer {
++            renderer.resize(input.width, input.height);
++        }
++        if input.flags & 2 != 0 {
++            self.reset_touch();
++        }
++        if input.quick_match != 0 {
++            if self.mobile_screen() == 0 {
++                PLAYERS.set(players);
++            }
++            self.quick_match(input.quick_match)?;
++        }
++        self.sync_binding_context();
++        let before = self.mobile_screen();
++        // Simulator UI fixture: skip walking to the hangar, then use real flight inputs.
++        #[cfg(target_abi = "sim")]
++        if before == 6 && input.flags & 16 != 0 {
++            if let Some((w, _)) = &mut self.walk {
++                if w.space_battle() {
++                    let craft = w.sim.alive_vehicles().find(|(_, v)| {
++                        v.kind == core::vehicle::VehicleKind::Flyer && !v.has_pilot()
++                            && v.home_team.or(v.team) == Some(w.player_team())
++                            && v.flyer.phase == core::vehicle::flyer::FlightPhase::Landed
++                    }).map(|(h, _)| h);
++                    if let Some(h) = craft {
++                        w.sim.enter_vehicle(w.player, h, 0);
++                    }
++                }
++            }
++        }
++        if self.screen == Screen::Loading {
++            if input.tapped_menu != 0 || input.flags & 1 != 0 {
++                self.loading_press();
++            }
++        } else {
++            self.touch.held_menu = input.held_menu;
++            self.touch.tapped_menu |= input.tapped_menu;
++            // Spawn controls share a pad with play, never the menu edges.
++            // Ignore taps until the active screen accepts that input family.
++            if (3..=8).contains(&before) || before == 11 {
++                let gameplay = !(buttons::RESPAWN | buttons::FIRST_PERSON | buttons::MOUSE_AIM);
++                self.touch.held = input.held & gameplay;
++                self.touch.sticks = [input.move_x, input.move_y, input.aim_x, input.aim_y];
++                self.kbm
++                    .latch_touch(input.tapped & gameplay, input.yaw, input.pitch);
++            }
++            let click = input.flags & 1 != 0;
++            let pointer = if click || input.scroll != 0.0 {
++                let point = [
++                    input.pointer_x * input.width as f32,
++                    input.pointer_y * input.height as f32,
++                ];
++                self.shell_pointer.moved_to(point);
++                if click {
++                    self.shell_pointer.click();
++                    self.touch.release_pointer = Some(point);
++                }
++                self.shell_pointer.wheel(input.scroll);
++                Some((Some(point), click, input.scroll))
++            } else {
++                self.touch
++                    .release_pointer
++                    .take()
++                    .map(|p| (Some(p), false, 0.0))
++            };
++            if let Some(overlay) = &mut self.overlay {
++                overlay.set_controller_pointer(pointer);
++            }
++        }
++
++        let tick = self.walk.as_ref().map(|(w, _)| w.sim.tick);
++        for (old, new) in self.touch.guests.iter_mut().zip(guests) {
++            let pending = *old;
++            *old = *new;
++            if new.flags & 2 == 0 {
++                old.tapped |= pending.tapped;
++                old.yaw += pending.yaw;
++                old.pitch += pending.pitch;
++            }
++        }
++        self.touch.power_level = (input.flags >> 2) & 3;
++        self.frame_event(None, WindowEvent::RedrawRequested);
++        if self.screen == Screen::Shell {
++            PLAYERS.set(1);
++        }
++        if self.paused || tick != self.walk.as_ref().map(|(w, _)| w.sim.tick) {
++            self.touch.guests = Default::default();
++        }
++        if let Some(err) = self.failure.take() {
++            return Err(err);
++        }
++        match self.close_pending.take() {
++            Some(CloseReason::Quit) => {
++                // The desktop Quit command returns to the title under UIKit.
++                self.front = None;
++                self.init_shell();
++                self.reset_touch();
++            }
++            Some(_) => anyhow::bail!("The game could not present a frame. See the engine log."),
++            None => {}
++        }
++        let status = self.mobile_status();
++        if before != status.screen {
++            let guests = self.touch.guests;
++            self.reset_touch();
++            self.touch.guests = guests;
++        }
++        Ok(status)
++    }
++
++    fn mobile_screen(&self) -> u32 {
++        match self.screen {
++            Screen::Shell => self.front.as_ref().map_or(0, |front| front.phone_page()),
++            Screen::Lobby | Screen::NetWait => 1,
++            Screen::Loading => 2,
++            Screen::Battle if self.paused || self.controls.is_some() => 9,
++            Screen::Battle if self.battle_movie_pending() => 16,
++            Screen::Battle if self.campaign_map.is_some() => 15,
++            Screen::Battle => {
++                let Some((walk, _)) = &self.walk else {
++                    return 11;
++                };
++                if walk.sim.outcome.is_some() {
++                    return 10;
++                }
++                if walk.campaign.as_ref().is_some_and(|c| c.popup().is_some()) {
++                    return 12;
++                }
++                Self::seat_screen(walk)
++            }
++        }
++    }
++
++    fn seat_screen(walk: &game::walk::WalkSim) -> u32 {
++        if super::spawn_screen_up(walk) {
++            return match walk.sim.spawn_stage.get(usize::from(walk.local_slot)) {
++                Some(SpawnStage::Side) => 3,
++                Some(SpawnStage::Map) => 4,
++                Some(SpawnStage::Class | SpawnStage::Alive) => 5,
++                _ => 11,
++            };
++        }
++        match game::control_layout::current(walk) {
++            Some(ControlContext::Infantry) => 6,
++            Some(ControlContext::Vehicle) => 7,
++            Some(ControlContext::Starfighter) => 8,
++            None => 11,
++        }
++    }
++
++    fn mobile_status(&self) -> Status {
++        let mut s = Status {
++            screen: self.mobile_screen(),
++            clip: -1,
++            reserve: -1,
++            secondary: -1,
++            ..Default::default()
++        };
++        let Some((w, _)) = &self.walk else { return s };
++        if self.profile.settings.viewpoint.is_first() {
++            s.flags |= 4;
++        }
++        if self.score_hold.shown() {
++            s.flags |= 256;
++        }
++        Self::fill_status(w, s, Some(&self.feed), self.touch.pad(1.0))
++    }
++
++    fn fill_status(w: &game::walk::WalkSim, mut s: Status, feed: Option<&game::event_feed::EventFeed>, pad: PadState) -> Status {
++        s.tick = w.sim.tick;
++        if w.sim.hero_offer(usize::from(w.local_slot)).is_some() {
++            s.flags |= 1;
++        }
++        if w.campaign.is_some() {
++            s.flags |= 2;
++        }
++        if s.screen == 5 {
++            // The deploy menu also belongs to players who aren't alive yet.
++            let Some(u) = w.sim.units.get(w.player.index as usize) else { return s };
++            let slot = usize::from(w.local_slot);
++            if let Some(idx) = w.sim.spawn_class_choice(slot, u.team) {
++                let name = feed.and_then(|f| f.class_names(u.team).get(idx))
++                    .or_else(|| w.team_template(u.team).classes.get(idx).map(|c| &c.label));
++                if let Some(name) = name {
++                    let n = name.floor_char_boundary(31.min(name.len()));
++                    s.deploy_name[..n].copy_from_slice(&name.as_bytes()[..n]);
++                }
++            }
++        }
++        let Some(u) = w.sim.unit(w.player) else {
++            return s;
++        };
++        if (6..=8).contains(&s.screen) {
++            touch_actions::fill(w, &mut s, pad);
++        }
++        if u.zoom.is_some() {
++            s.flags |= 8;
++        }
++        if u.weapon.reload_timer > 0.0 {
++            s.flags |= 16;
++        }
++        s.flags |= match u.soldier.stance {
++            Stance::Crouch => 32,
++            Stance::Jump | Stance::Fall => 64,
++            Stance::Sprint => 128,
++            Stance::Roll => 512,
++            _ => 0,
++        };
++        s.x = u.soldier.pos.x;
++        s.y = u.soldier.pos.y;
++        s.z = u.soldier.pos.z;
++        s.yaw = u.soldier.yaw;
++        s.pitch = u.soldier.pitch;
++        if s.screen == 8 {
++            use core::vehicle::{flyer::FlightPhase, VehicleKind};
++            if let Some((m, v)) = u.mount.and_then(|m| w.sim.vehicle(m.vehicle).map(|v| (m, v))) {
++                s.health = (v.health.cur / v.health.max.max(1.0)).clamp(0.0, 1.0);
++                s.x = v.pos.x;
++                s.y = v.pos.y;
++                s.z = v.pos.z;
++                let forward = v.rot * glam::Vec3::Z;
++                s.yaw = forward.x.atan2(forward.z);
++                s.pitch = forward.y.clamp(-1.0, 1.0).asin();
++                s.weapon = m.vehicle.index;
++                if let Some(Some(gun)) = v.guns.get(usize::from(m.seat)) {
++                    s.shots = gun.weapons.iter().map(|g| g.shots_fired as u32).fold(0, u32::wrapping_add);
++                }
++                if w.space_battle() { s.flags |= 4096; }
++                if v.flyer.phase == FlightPhase::Landed { s.flags |= 8192; }
++                if v.flyer.boosting { s.flags |= 16384; }
++                if v.flyer.phase == FlightPhase::Flying { s.flags |= 32768; }
++                // In the pilot's view local +X is left, +Y up and +Z forward.
++                let sector = |d: glam::Vec3| -> u32 {
++                    let p = v.rot.inverse() * d;
++                    if p.length_squared() < 0.0001 { 0 }
++                    else if p.y.abs() > p.x.abs().max(p.z.abs()) { if p.y > 0.0 { 5 } else { 6 } }
++                    else if p.x.abs() > p.z.abs() { if p.x > 0.0 { 3 } else { 4 } }
++                    else if p.z > 0.0 { 1 } else { 2 }
++                };
++                if let Some((h, tick, dir)) = feed.and_then(|f| f.flight_hit) {
++                    if h == m.vehicle && s.tick.saturating_sub(tick) < core::TICK_HZ as u64 {
++                        s.flags |= sector(dir) << 20;
++                    }
++                }
++                if v.flyer.phase == FlightPhase::Flying {
++                    let nearest = w.sim.alive_vehicles()
++                        .filter(|(_, other)| other.kind == VehicleKind::Flyer && other.has_pilot()
++                            && other.flyer.phase == FlightPhase::Flying
++                            && other.team.is_some_and(|t| w.sim.hostile(u.team, t)))
++                        .map(|(_, other)| other.pos - v.pos)
++                        .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
++                    if let Some(d) = nearest {
++                        s.flags |= sector(d) << 16;
++                        s.clip = d.length().round() as i32;
++                    }
++                }
++                return s;
++            }
++        }
++        s.weapon = u32::from(u.weapon_slot);
++        s.shots = u.weapon.shots_fired as u32;
++        s.health = (u.health.cur / u.health.max.max(1.0)).clamp(0.0, 1.0);
++        if u.weapon
++            .rounds(&w.sim.weapon_classes[u.weapon_class])
++            .is_some()
++        {
++            s.clip = u.weapon.clip as i32;
++            s.reserve = u.weapon.spare as i32;
++        }
++        if let Some(h) = u.cur1.and_then(|i| u.held.get(usize::from(i))) {
++            s.flags |= 1024;
++            let class = &w.sim.weapon_classes[h.class];
++            if class.thrown.is_some() {
++                s.flags |= 2048;
++            }
++            s.secondary_slot = u32::from(h.slot);
++            s.secondary = h.state.rounds(class).map_or(-1, |v| v as i32);
++        }
++        s
++    }
++}
++
++thread_local! {
++    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
++}
++
++// Keep Rust unwinding on its side of the ABI. The caller stops rendering and
++// displays the error on the phone. No further frames use a failed engine.
++fn guarded<T: Default>(body: impl FnOnce() -> Result<T>) -> T {
++    let error = match catch_unwind(AssertUnwindSafe(body)) {
++        Ok(Ok(value)) => return value,
++        Ok(Err(error)) => format!("{error:#}"),
++        Err(panic) => panic
++            .downcast_ref::<String>()
++            .cloned()
++            .or_else(|| panic.downcast_ref::<&str>().map(|v| v.to_string()))
++            .unwrap_or_else(|| "Engine panic".into()),
++    };
++    eprintln!("OpenBF iPhone: {error}");
++    LAST_ERROR.with(|slot| {
++        *slot.borrow_mut() = CString::new(error.replace('\0', " ")).unwrap_or_default()
++    });
++    T::default()
++}
++
++#[no_mangle]
++extern "C" fn bf_last_error() -> *const c_char {
++    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
++}
++
++#[no_mangle]
++extern "C" fn bf_open(layer: *mut c_void, width: u32, height: u32) -> *mut App {
++    guarded(|| App::mobile_open(layer, width, height).map(Box::into_raw))
++}
++
++#[no_mangle]
++unsafe extern "C" fn bf_frame(
++    app: *mut App,
++    input: *const FrameInput,
++    out: *mut Status,
++    cells: *mut [u32; 4],
++    players: u32,
++    capture_mask: u32,
++    context: *mut c_void,
++    receive: extern "C" fn(*mut c_void, u32, u32, u32, u32, bool, *const u8),
++) -> bool {
++    guarded(|| {
++        // The serial caller supplies four non-overlapping entries per array.
++        let app = unsafe { &mut *app };
++        let frames = unsafe { &*input.cast::<[FrameInput; 4]>() };
++        let input = frames[0];
++        let requested = if capture_mask != 0 && !app.paused {
++            app.split_cells()
++                .unwrap_or_default()
++                .into_iter()
++                .enumerate()
++                .skip(1)
++                .filter(|(i, _)| capture_mask & (1 << i) != 0)
++                .collect()
++        } else {
++            Vec::new()
++        };
++        if let Some(r) = &mut app.renderer {
++            r.request_phone_frame(requested);
++        }
++        let status = app.mobile_frame(input, &frames[1..], players.clamp(1, 4) as usize)?;
++        let page = status.screen;
++        unsafe {
++            out.write(status);
++        }
++        // Only deliver a completed view to the same seat and layout. The Swift
++        // callback makes its own copy before the mapped buffer is recycled.
++        let layout = app.split_cells();
++        if let Some(r) = &mut app.renderer {
++            r.poll_phone_frame(|seat, rect, stride, bgra, bytes| {
++                if page != 9
++                    && players > 1
++                    && layout.as_ref().and_then(|l| l.get(seat)) == Some(&rect)
++                {
++                    receive(
++                        context,
++                        seat as u32,
++                        rect[2],
++                        rect[3],
++                        stride,
++                        bgra,
++                        bytes.as_ptr(),
++                    );
++                }
++            });
++        }
++        if let Some(layout) = layout {
++            let w = &mut app.walk.as_mut().unwrap().0;
++            for (i, cell) in layout.into_iter().enumerate().take(4) {
++                if page != 9 {
++                    unsafe {
++                        cells.add(i).write(cell);
++                    }
++                }
++                if i == 0 {
++                    continue;
++                }
++                let mut guest = Status {
++                    screen: page,
++                    clip: -1,
++                    reserve: -1,
++                    secondary: -1,
++                    ..Default::default()
++                };
++                if !w.is_suspended(i) {
++                    guest = w.with_local(i, |walk| {
++                        if (3..=8).contains(&page) || page == 11 {
++                            guest.screen = App::seat_screen(walk);
++                        }
++                        // The tick has already consumed touch.guests.
++                        let pad = PadState {
++                            lx: PadState::quantize(frames[i].move_x),
++                            ly: PadState::quantize(frames[i].move_y),
++                            ..Default::default()
++                        };
++                        App::fill_status(walk, guest, app.split_feeds.get(i - 1), pad)
++                    });
++                }
++                unsafe {
++                    out.add(i).write(guest);
++                }
++            }
++        }
++        Ok(true)
++    })
++}
++
++// UIKit menus also run while the Nearby panel has stopped frame submission.
++// Play before the next frame, which may already transition into a match.
++#[no_mangle]
++unsafe extern "C" fn bf_menu_sound(
++    app: *mut App,
++    cue: u32,
++    idle: f32,
++    context: *mut c_void,
++    fallback: extern "C" fn(*mut c_void, *const u8, usize, f32, f32) -> bool,
++) -> bool {
++    use ui::shell_feel::MenuSound;
++    guarded(|| {
++        // SAFETY: only the engine worker uses this live handle, between frames.
++        let app = unsafe { &mut *app };
++        let sound = match cue {
++            1 => MenuSound::Select,
++            2 => MenuSound::Accept,
++            3 => MenuSound::Exit,
++            4 => MenuSound::Cancel,
++            _ => return Ok(false),
++        };
++        let sounds = if app.screen == Screen::Shell {
++            app.front.as_mut().and_then(|front| front.sounds.as_mut())
++        } else {
++            app.sounds.as_mut()
++        };
++        let Some(lib) = sounds else {
++            return Ok(false);
++        };
++        lib.advance_menu_clock(idle);
++        let starts = lib.play_2d(app.audio.as_mut(), sound.name());
++        let Some(start) = starts.first() else {
++            return Ok(false);
++        };
++        if app.audio.is_some() {
++            return Ok(true);
++        }
++        // RemoteIO can reject the default output format on the simulator.
++        // Borrow the same one-shot for AVFoundation only when no mixer exists.
++        let Ok(wav) = pak::read(&start.path) else {
++            return Ok(false);
++        };
++        Ok(fallback(
++            context,
++            wav.as_ptr(),
++            wav.len(),
++            start.gain * start.bus,
++            start.pitch,
++        ))
++    })
++}
++
++#[no_mangle]
++unsafe extern "C" fn bf_suspend(app: *mut App) -> bool {
++    guarded(|| unsafe { (&mut *app).mobile_suspend().map(|()| true) })
++}
++
++#[no_mangle]
++unsafe extern "C" fn bf_close(app: *mut App) {
++    guarded(|| {
++        // SAFETY: this is the unique handle returned by bf_open, released once.
++        drop(unsafe { Box::from_raw(app) });
++        Ok(())
++    })
++}
+diff --git a/engine/crates/game/src/main/windowed/split.rs b/engine/crates/game/src/main/windowed/split.rs
+index 4f6adfd75d2ffb4c01625803e6f37dbedfba0017..bc53e54f9b39870fa243149f4618cc0fc01fad9e 100644
+--- a/engine/crates/game/src/main/windowed/split.rs
++++ b/engine/crates/game/src/main/windowed/split.rs
+@@ -47,6 +47,10 @@ pub(crate) fn set_config(players: usize, keyboard: bool) {
+ }
+ 
+ fn config() -> Option<Config> {
++    #[cfg(target_os = "ios")]
++    if let Some(players) = super::mobile::phone_players() {
++        return Some(Config { players, keyboard: true });
++    }
+     CONFIG.get().copied()
+ }
+ 
+@@ -1289,6 +1293,10 @@ impl App {
+                         .map_or(0, |p| pad_menu_bits(&p, prev, stats)),
+                     _ => 0,
+                 };
++                #[cfg(target_os = "ios")]
++                if i > 0 && super::mobile::phone_players().is_some() {
++                    return self.touch.guest_menu(i);
++                }
+                 split.menu_prev[i] = now;
+                 let mut edges = game::kbm::menu_edges(now, prev, 0, false);
+                 if keyboard == Some(i) {
+@@ -1688,7 +1696,16 @@ impl App {
+                 if i == 0 {
+                     *sample0 = sample;
+                 }
++                #[cfg(target_os = "ios")]
++                let raw = if super::mobile::phone_players().is_some() {
++                    self.touch.seat_pad(i, look)
++                } else { raw };
+                 let pad = match (controls, is_keyboard) {
++                    #[cfg(target_os = "ios")]
++                    (Some(_), _) if super::mobile::phone_players().is_some() => {
++                        let flight = super::mobile::flight_axes(raw);
++                        if is_keyboard { kbm.flyer_pad(flight) } else { flight }
++                    }
+                     (Some(_), true) => kbm.flyer_pad(
+                         w.map_flight_sticks(profile.flight_controls, raw)
+                             .expect("flight controls selected"),
+diff --git a/engine/crates/game/src/main/windowed/touch_actions.rs b/engine/crates/game/src/main/windowed/touch_actions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..05b3722534563c28e3b970a2a437c546a6e0243f
+--- /dev/null
++++ b/engine/crates/game/src/main/windowed/touch_actions.rs
+@@ -0,0 +1,540 @@
++//! Per-local-player touch presentation. Keep wire IDs aligned with TouchAction in Controls.swift.
++use super::Status;
++use core::soldier::Stance;
++use core::vehicle::{flyer::FlightPhase, VehicleKind};
++use core::weapon::WeaponClass;
++
++#[repr(u8)]
++#[derive(Clone, Copy, PartialEq)]
++enum Action {
++    Fire = 1,
++    Slash = 2,
++    Block = 3,
++    Throw = 4,
++    Pull = 5,
++    Push = 6,
++    Lightning = 7,
++    Choke = 8,
++    Reload = 9,
++    Lock = 10,
++    Enter = 11,
++    Exit = 12,
++    Crouch = 13,
++    Stand = 14,
++    Roll = 15,
++    Deploy = 16,
++    Jump = 17,
++    Jet = 18,
++    TakeOff = 19,
++    Land = 20,
++    Zoom = 21,
++    Unzoom = 22,
++    Grenade = 23,
++    Rock = 24,
++    Repair = 25,
++    Mine = 26,
++    Detpack = 27,
++    Detonate = 28,
++    Supply = 29,
++    Turret = 30,
++    Droid = 31,
++    Damage = 32,
++    Armor = 33,
++    Heal = 34,
++    Protect = 35,
++    Poison = 36,
++    Cloak = 37,
++    Reveal = 38,
++    Flame = 39,
++    Rocket = 40,
++    Mortar = 41,
++    Torpedo = 42,
++    Cannon = 43,
++    Missile = 44,
++    Bomb = 45,
++    Beam = 46,
++    Laser = 47,
++    Tow = 48,
++    ShieldOn = 49,
++    ShieldOff = 50,
++    Return = 51,
++    Destruct = 52,
++    Claw = 53,
++    Chop = 54,
++    Spear = 55,
++    HeadGun = 56,
++    ChinGun = 57,
++    RearGun = 58,
++    Guided = 59,
++    ChainGun = 60,
++    TriShot = 61,
++    Arc = 62,
++    EMP = 63,
++    Launch = 64,
++    Rifle = 65,
++    Pistol = 66,
++    Shotgun = 67,
++    Bowcaster = 68,
++    Sniper = 69,
++    WingGun = 71,
++    Prone = 72,
++    Leap = 73,
++    JetOff = 74,
++    ChangeClass = 75,
++}
++use Action::*;
++
++// controls bits shared with BFStatus in Controls.swift
++const LIVE: u32 = 1;
++const MOVE: u32 = 2;
++const SWITCH: u32 = 4;
++const PREV: u32 = 8;
++const BOOST: u32 = 16;
++const TRICKS: u32 = 32;
++const NEAR_ORDERS: u32 = 64;
++// Bits 8..15 hold the primary switch destination.
++const RELEASE_ORDERS: u32 = 1 << 16;
++const BOARD_ORDER: u32 = 1 << 17;
++const EXIT_ORDER: u32 = 1 << 18;
++const GUNNER_ORDERS: u32 = 1 << 19;
++const REMOTE: u32 = 128;
++
++fn item(c: &WeaponClass, active: bool, remote: bool) -> Action {
++    let n = c.name.as_str();
++    if c.repair.is_some() {
++        return Repair;
++    }
++    if c.saber_throw.is_some() || n.ends_with("sabre_throw") {
++        return Throw;
++    }
++    if n.contains("acklay") || n.contains("wampa") {
++        return Claw;
++    }
++    if n.ends_with("_axe") {
++        return Chop;
++    }
++    if n.ends_with("_spear") {
++        return Spear;
++    }
++    if c.saber.is_some() {
++        return Slash;
++    }
++    if c.cloak.is_some() {
++        return if active { Reveal } else { Cloak };
++    }
++    if c.remote.is_some() {
++        return Droid;
++    }
++    if c.guided.is_some() {
++        return Guided;
++    }
++    if let Some(m) = &c.mine {
++        return if m.item.remote {
++            if remote {
++                Detonate
++            } else {
++                Detpack
++            }
++        } else {
++            Mine
++        };
++    }
++    if let Some(a) = &c.ability {
++        return if a.poison.0 > 0. {
++            Poison
++        } else if a.offense.0 > 0. {
++            Damage
++        } else if a.regeneration.0 > 0. {
++            Heal
++        } else if n.contains("invuln") {
++            Protect
++        } else {
++            Armor
++        };
++    }
++    for (key, action) in [
++        ("force_push", Push),
++        ("force_pull", Pull),
++        ("lightning", Lightning),
++        ("choke", Choke),
++        ("autoturret", Turret),
++        ("powerup", Supply),
++        ("timebomb", Bomb),
++        ("_rock", Rock),
++        ("flamethrower", Flame),
++        ("rocket", Rocket),
++        ("mortar", Mortar),
++        ("torpedo", Torpedo),
++        ("trishot", TriShot),
++        ("arccaster", Arc),
++        ("emp_launcher", EMP),
++    ] {
++        if n.ends_with(key) || (key != "_rock" && n.contains(key)) {
++            return action;
++        }
++    }
++    if c.thrown.is_some() {
++        Grenade
++    } else {
++        Fire
++    }
++}
++
++fn station(c: &WeaponClass) -> Action {
++    let n = c.name.as_str();
++    if c.ordnance.tow.is_some() || n.contains("snowspeeder_reargun") {
++        return Tow;
++    }
++    if c.guided.is_some() {
++        return Guided;
++    }
++    for (key, a) in [
++        ("guided", Guided),
++        ("torpedo", Torpedo),
++        ("missile", Missile),
++        ("stinger", Missile),
++        ("bomb", Bomb),
++        ("rocket", Rocket),
++        ("beam", Beam),
++        ("_ball", Beam),
++        ("laser", Laser),
++        ("mortar", Mortar),
++        ("chaingun", ChainGun),
++        ("_head", HeadGun),
++        ("_chin", ChinGun),
++        ("rear_gun", RearGun),
++        ("_wing", WingGun),
++        ("launcher", Launch),
++    ] {
++        if n.contains(key) {
++            return a;
++        }
++    }
++    Cannon
++}
++
++fn zoom(c: &WeaponClass, step: Option<u8>) -> u8 {
++    if !c.zooms() {
++        0
++    } else if c.zoom_press(step).is_some() {
++        Zoom as u8
++    } else {
++        Unzoom as u8
++    }
++}
++
++fn destination(c: &WeaponClass) -> Action {
++    let action = item(c, false, false);
++    if action != Fire {
++        return action;
++    }
++    let name = c.name.as_str();
++    for (key, action) in [
++        ("pistol", Pistol),
++        ("sniper", Sniper),
++        ("shotgun", Shotgun),
++        ("bowcaster", Bowcaster),
++        ("rifle", Rifle),
++        ("chaingun", ChainGun),
++    ] {
++        if name.contains(key) {
++            return action;
++        }
++    }
++    Fire
++}
++
++pub(super) fn fill(w: &game::walk::WalkSim, s: &mut Status, pad: core::sim::PadState) {
++    use core::sim::PadState;
++    use core::soldier::Soldier;
++    use core::squad::{OrderSeat, ORDER_REACH, RELEASE_REACH};
++    use core::unit::Controller;
++    let sim = &w.sim;
++    let h = w.player;
++    let i = h.index as usize;
++    let Some(u) = sim.unit(h) else { return };
++    s.controls = LIVE;
++    if !u.alive {
++        return;
++    }
++    if sim.controlled_guided(h).is_some() {
++        s.controls |= REMOTE;
++        s.use_action = Return as u8;
++        s.secondary_action = Detonate as u8;
++        return;
++    }
++    if let Some(d) = sim.controlled_droid(h) {
++        s.controls |= MOVE | REMOTE;
++        s.use_action = Return as u8;
++        s.primary_action = Fire as u8;
++        if sim.weapon_classes[d.weapon_class]
++            .remote
++            .as_ref()
++            .is_some_and(|r| r.destruct.is_some())
++        {
++            s.secondary_action = Destruct as u8;
++        }
++        return;
++    }
++    let nearby = |reach: f32| {
++        sim.units.iter().any(|a| {
++            a.alive
++                && a.team == u.team
++                && a.controller == Controller::Ai
++                && a.mount.is_none()
++                && a.soldier.pos.distance_squared(u.soldier.pos) <= reach * reach
++        })
++    };
++    if let Some(m) = u.mount {
++        let Some(v) = sim.vehicle(m.vehicle) else {
++            return;
++        };
++        if let Some((_, role)) = sim.order_seat(w.local_slot) {
++            if nearby(ORDER_REACH) {
++                s.controls |= BOARD_ORDER;
++            }
++            if v.seats
++                .iter()
++                .filter_map(|a| a.occupant)
++                .any(|h| sim.unit(h).is_some_and(|a| a.controller == Controller::Ai))
++            {
++                s.controls |= EXIT_ORDER;
++                if role == OrderSeat::Gunner {
++                    s.controls |= GUNNER_ORDERS;
++                }
++            }
++        }
++        let seat = usize::from(m.seat);
++        s.control_seat = (m.vehicle.index + 1) << 8 | seat as u32;
++        let class = v.class as usize;
++        let pilot = seat == 0 && v.kind != VehicleKind::Turret;
++        let flyer = v.kind == VehicleKind::Flyer;
++        let flying = v.flyer.phase == FlightPhase::Flying;
++        let region = if flyer {
++            sim.flyer_region_coverage(v)
++        } else {
++            (false, false)
++        };
++        if !sim.rider_held_in_flight(h) {
++            s.use_action = Exit as u8
++        }
++        if !sim.tow_seat_locked(h) {
++            let target = |rev| {
++                sim.seat_in_direction(h, rev).filter(|&k| {
++                    !v.seats[k as usize]
++                        .occupant
++                        .is_some_and(|o| sim.tow_seat_locked(o))
++                })
++            };
++            let next = target(false);
++            if next.is_some() {
++                s.controls |= SWITCH
++            }
++            if target(true).is_some_and(|k| Some(k) != next) {
++                s.controls |= PREV
++            }
++        }
++        if pilot && (!flyer || flying) {
++            s.controls |= MOVE
++        }
++        if pilot && flyer {
++            if v.flyer.phase == FlightPhase::Landed {
++                s.jump_action = TakeOff as u8
++            }
++            if flying && (sim.landing_regions.is_empty() || region.1) {
++                s.jump_action = Land as u8
++            }
++            if flying && !region.0 {
++                s.controls |= TRICKS;
++                if sim
++                    .flyer_params
++                    .get(class)
++                    .and_then(Option::as_ref)
++                    .is_some_and(|p| p.boost_speed > 0.)
++                {
++                    s.controls |= BOOST
++                }
++            }
++        } else if pilot {
++            if let Some(Some(p)) = sim.hover_params.get(class) {
++                if p.jump.force > 0. {
++                    s.jump_action = Jump as u8
++                }
++                if p.boost_speed > 0. {
++                    s.controls |= BOOST
++                }
++            }
++        }
++        if flyer && (!flying || region.0) {
++            return;
++        }
++        let Some(g) = sim
++            .seat_setup
++            .get(class)
++            .and_then(Option::as_ref)
++            .and_then(|setup| setup.guns.get(seat))
++            .and_then(Option::as_ref)
++        else {
++            return;
++        };
++        let Some(st) = v.guns.get(seat).and_then(Option::as_ref) else {
++            return;
++        };
++        for (k, gun) in g.weapons.iter().take(2).enumerate() {
++            let c = &sim.weapon_classes[gun.class];
++            if k == 0 && g.turn.is_some() {
++                s.zoom_action = zoom(c, st.zoom.map(|z| u8::from(z != c.zoom_min)));
++                if st.zoom.is_some() {
++                    s.flags |= 8
++                }
++            }
++            if flyer && c.lock_time > 0. && c.ordnance.missile.is_some() {
++                s.reload_action = Lock as u8
++            }
++            if !st.weapons.get(k).is_some_and(|a| !a.out_of_ammo(c)) {
++                continue;
++            }
++            if k == 0 {
++                s.primary_action = station(c) as u8
++            } else {
++                s.secondary_action = station(c) as u8
++            }
++        }
++        return;
++    }
++
++    s.controls |= MOVE;
++    if nearby(ORDER_REACH) {
++        s.controls |= NEAR_ORDERS | RELEASE_ORDERS;
++    } else if nearby(RELEASE_REACH) {
++        s.controls |= RELEASE_ORDERS;
++    }
++    let c = &sim.weapon_classes[u.weapon_class];
++    let carrier = sim.carries_flag(h);
++    if sim.enter_target(h).is_some() {
++        s.use_action = Enter as u8;
++    } else if !sim.classes[usize::from(u.team.min(1))].is_empty()
++        && !sim.hero_locked(usize::from(w.local_slot))
++        && sim.class_change_post(i).is_some()
++    {
++        s.use_action = ChangeClass as u8;
++    }
++    if let Some(d) = &u.droideka {
++        if !d.no_fire() {
++            s.primary_action = Fire as u8;
++            if d.shield.points > 0. {
++                s.secondary_action = if d.shield.on { ShieldOff } else { ShieldOn } as u8;
++            }
++            s.zoom_action = zoom(c, u.zoom.map(|z| z.step));
++        }
++        if d.walk_state() && !carrier {
++            s.stance_action = Roll as u8
++        }
++        if d.form() == core::droideka::Form::Ball {
++            s.stance_action = Deploy as u8;
++            s.jump_action = Jump as u8;
++            if !carrier {
++                s.controls |= BOOST
++            }
++        }
++        return;
++    }
++    let soldier = &u.soldier;
++    let stance = soldier.stance;
++    let constants = &u.consts;
++    let moving = Soldier::roll_predicate(PadState::axis(pad.ly), PadState::axis(pad.lx));
++    if moving {
++        if matches!(stance, Stance::Stand | Stance::Sprint | Stance::Crouch)
++            && constants.roll_speed_factor > 0.
++            && !soldier.energy_depleted
++        {
++            s.stance_action = Roll as u8;
++        }
++    } else {
++        s.stance_action = match Soldier::stance_tap_target_with(
++            stance,
++            soldier.time_in_stance + core::TICK_DT,
++            !sim.prone_off,
++        ) {
++            Some(Stance::Crouch) => Crouch as u8,
++            Some(Stance::Stand) => Stand as u8,
++            Some(Stance::Prone) => Prone as u8,
++            _ => 0,
++        };
++    }
++    s.jump_action = match stance {
++        Stance::Stand | Stance::Sprint if soldier.jump_open(core::TICK_DT, sim.ground_rules) => {
++            Jump as u8
++        }
++        Stance::Crouch | Stance::Prone
++            if soldier.jump_stands_after(core::TICK_DT) && s.stance_action != Stand as u8 =>
++        {
++            Stand as u8
++        }
++        Stance::Jump | Stance::Fall
++            if !carrier && constants.has_jet() && soldier.fuel >= constants.jet_fuel_min_border =>
++        {
++            if c.saber.is_some() {
++                Leap as u8
++            } else {
++                Jet as u8
++            }
++        }
++        Stance::Jet | Stance::Hover => JetOff as u8,
++        _ => 0,
++    };
++    if !carrier {
++        s.controls |= BOOST
++    }
++    let (free, no_reload) = sim.ammo_cheats(i);
++    let primary = item(c, u.cloak.active, sim.has_remote_items(i, u.weapon_class));
++    if free || !u.weapon.out_of_ammo(c) || primary == Detonate {
++        s.primary_action = primary as u8
++    }
++    if primary == Slash {
++        s.reload_action = Block as u8
++    } else if !no_reload && u.weapon.can_start_reload(c, free) {
++        s.reload_action = Reload as u8
++    } else if sim.can_pick_foot_target(w.local_slot as usize) {
++        s.reload_action = Lock as u8
++    }
++    if let Some(k) = sim
++        .next_channel0(i)
++        .filter(|&k| primary != Slash && u.held[k].class != u.weapon_class)
++    {
++        s.controls |= SWITCH | ((destination(&sim.weapon_classes[u.held[k].class]) as u32) << 8);
++    }
++    let mut zoom_class = c;
++    if let Some(a) = u.cur1.and_then(|k| u.held.get(k as usize)) {
++        let wc = &sim.weapon_classes[a.class];
++        let remote = sim.has_remote_items(i, a.class);
++        if free || !a.state.out_of_ammo(wc) || remote {
++            s.secondary_action = item(wc, false, remote) as u8;
++        }
++        if u.active_channel == 1 {
++            zoom_class = wc
++        }
++        if let Some(next) = sim
++            .next_channel1(i)
++            .map(|k| &u.held[k])
++            .filter(|b| b.class != a.class)
++        {
++            s.next_action = item(
++                &sim.weapon_classes[next.class],
++                false,
++                sim.has_remote_items(i, next.class),
++            ) as u8;
++        }
++    }
++    if primary == Slash
++        && (u.weapon.saber_flight.is_some()
++            || u.held.iter().any(|a| a.state.saber_flight.is_some()))
++    {
++        s.primary_action = 0;
++        s.reload_action = 0;
++        if s.secondary_action == Throw as u8 {
++            s.secondary_action = 0;
++        }
++    }
++    s.zoom_action = zoom(zoom_class, u.zoom.map(|z| z.step));
++}
+diff --git a/engine/crates/game/src/main/windowed/xr.rs b/engine/crates/game/src/main/windowed/xr.rs
+index 07be3900a504f990a10ff408d51860934a9267e4..6463f7a460e94d37cc49ce20eaa5e0404e691861 100644
+--- a/engine/crates/game/src/main/windowed/xr.rs
++++ b/engine/crates/game/src/main/windowed/xr.rs
+@@ -187,11 +187,11 @@ impl App {
+         Ok(())
+     }
+ 
+-    pub(super) fn finish_redraw(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
++    pub(super) fn finish_redraw(&mut self, event_loop: Option<&winit::event_loop::ActiveEventLoop>) {
+         if let (Some(ext), Some(renderer)) = (&mut self.display_ext, &self.renderer) {
+             if let Err(error) = ext.finish_flat(renderer) {
+                 self.failure = Some(error);
+-                event_loop.exit();
++                if let Some(el) = event_loop { el.exit(); }
+                 return;
+             }
+         }
+diff --git a/engine/crates/game/src/profile.rs b/engine/crates/game/src/profile.rs
+index a4e111cedf7eb9349b40edafd5fa513bacbbbe55..24edc9d95341753df6e6f54566b672bc23ff1ec8 100644
+--- a/engine/crates/game/src/profile.rs
++++ b/engine/crates/game/src/profile.rs
+@@ -365,10 +365,12 @@ impl Default for Settings {
+             mouse_sensitivity: MOUSE_SENSITIVITY_DEFAULT,
+             pad_look_sensitivity: 1.0,
+             invert_y: false,
+-            graphics_tier: Default::default(),
++            graphics_tier: if cfg!(target_os = "ios") {
++                crate::graphics_tier::GraphicsTier::Low
++            } else { Default::default() },
+             colour_style: None,
+             terrain_lod: false,
+-            hard_shadows: true,
++            hard_shadows: !cfg!(target_os = "ios"),
+             scene_softness: false,
+             auto_quality: true,
+             viewpoint: crate::viewpoint::Viewpoint::default(),
+diff --git a/engine/crates/game/src/soldier_vis/lod.rs b/engine/crates/game/src/soldier_vis/lod.rs
+index e4507b8ce0c53358d68f7c16fe2e40823afc45d4..b9e360b2fe9d2a9999e35320bb93e7d9fc36047f 100644
+--- a/engine/crates/game/src/soldier_vis/lod.rs
++++ b/engine/crates/game/src/soldier_vis/lod.rs
+@@ -280,7 +280,19 @@ impl SoldierVisuals {
+                 player: i == walk.player.index as usize,
+             });
+         }
++        // In a quarter-size viewport, use the authored low mesh sooner.
++        // Keep the visibility list, the local body and close-ups unchanged.
++        let grid = cfg!(target_os = "ios") && walk.local_count() >= 3;
+         self.lod_view.choose(self.bf2, zoom);
++        if grid {
++            for c in &self.lod_view.queue {
++                if c.low && !c.player && c.depth - c.radius > 9.0 * zoom
++                    && matches!(self.lod_view.choices[c.index], Choice::High)
++                {
++                    self.lod_view.choices[c.index] = Choice::Low;
++                }
++            }
++        }
+     }
+ 
+     pub fn soldier_lod_choices(&self) -> &[Choice] {
+diff --git a/engine/crates/game/src/sounds.rs b/engine/crates/game/src/sounds.rs
+index 7a0a37d61f104b118db19946730910f844bd3da8..2d4fdb072273be4092f64133d994824d3c16cb71 100644
+--- a/engine/crates/game/src/sounds.rs
++++ b/engine/crates/game/src/sounds.rs
+@@ -161,6 +161,14 @@ fn note_music(g: &GlobalRon, dir: &Path, out: &mut HashMap<(u32, u32), audio::St
+                                 seg.offset,
+                             ))
+                         })
++                        .map(|restored| {
++                            let mobile = restored.with_extension("opus");
++                            if pak::is_file(&mobile) {
++                                mobile
++                            } else {
++                                restored
++                            }
++                        })
+                         .filter(|restored| pak::is_file(restored))
+                         .unwrap_or_else(|| path.clone()),
+                     offset: seg.offset,
+diff --git a/engine/crates/game/src/sounds/tests.rs b/engine/crates/game/src/sounds/tests.rs
+index 85ce5e45843f057033ccc7ba973d24eda8dcf90f..8d5207e9674bc053661a90ef33dbb317cc2108d0 100644
+--- a/engine/crates/game/src/sounds/tests.rs
++++ b/engine/crates/game/src/sounds/tests.rs
+@@ -809,7 +809,12 @@ fn a_low_health_voice_is_the_units_own_handles_not_a_slots() {
+         Vec::new(),
+         Vec::new(),
+     );
+-    v.calls(&w.sim, w.rosters(), &[(w.local_slot, w.player)], &w.vehicle_sounds);
++    v.calls(
++        &w.sim,
++        w.rosters(),
++        &[(w.local_slot, w.player)],
++        &w.vehicle_sounds,
++    );
+     assert!(v.calls_asked.iter().all(|a| a.call != Call::LowHealth));
+     assert!(asked(&w), "asked at full health, on its own handle");
+     w.sim.units[me as usize].alive = false;
+@@ -2210,7 +2215,11 @@ fn every_gc_site_and_era_resolves_its_armies_voice() {
+             }
+         }
+     }
+-    assert!(missing.is_empty(), "{checked} battles; missing:\n{}", missing.join("\n"));
++    assert!(
++        missing.is_empty(),
++        "{checked} battles; missing:\n{}",
++        missing.join("\n")
++    );
+ }
+ 
+ /// The donor fills only what the map lacks: BF1 Endor with the Clone Wars
+@@ -2250,8 +2259,14 @@ fn a_missing_era_is_filled_from_a_donor_bank() {
+     }
+     // The Republic's capture line is now its own take, not the Alliance's
+     // alias in end1gcw; the Empire's own line is unchanged.
+-    assert_ne!(lib.audio_of_name("rep_off_com_report_captured_commandpost"), alias);
+-    assert_eq!(lib.audio_of_name("imp_off_com_report_captured_commandpost"), own);
++    assert_ne!(
++        lib.audio_of_name("rep_off_com_report_captured_commandpost"),
++        alias
++    );
++    assert_eq!(
++        lib.audio_of_name("imp_off_com_report_captured_commandpost"),
++        own
++    );
+     // A second call adds nothing.
+     assert_eq!(lib.import_missing_eras(&end1, ["rep", "cis"], &wanted), 0);
+     let nab1 = root.join("bf1_nab1");
+diff --git a/engine/crates/game/src/spawn_page.rs b/engine/crates/game/src/spawn_page.rs
+index 29ee044abb4d9d72af2c9d941cf42f5767dde8f5..f8d2afa3dd9c776196afb5b82b091e90a1e52f74 100644
+--- a/engine/crates/game/src/spawn_page.rs
++++ b/engine/crates/game/src/spawn_page.rs
+@@ -51,7 +51,7 @@ pub fn page(
+                     "Defeat enemies to score {} points.",
+                     core::sim::deathmatch::XL_SCORE_LIMIT
+                 )
+-            } else if walk.sim.is_hunt() {
++            } else if walk.sim.is_hunt() || walk.sim.hero_assault() {
+                 "Defeat the opposing team to score points.".to_owned()
+             } else {
+                 feed.space_objective(me.team)
+diff --git a/engine/crates/ios/Cargo.toml b/engine/crates/ios/Cargo.toml
+new file mode 100644
+index 0000000000000000000000000000000000000000..940257ee3b932d0be445bf68eaba02cf47c7cc33
+--- /dev/null
++++ b/engine/crates/ios/Cargo.toml
+@@ -0,0 +1,46 @@
++[package]
++name = "openbf_ios"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++publish = false
++
++# Use the same shell, battle setup and frame loop as the desktop executable.
++[lib]
++path = "../game/src/main.rs"
++crate-type = ["staticlib"]
++test = false
++doctest = false
++
++[dependencies]
++game = { path = "../game", default-features = false }
++core = { path = "../core" }
++extensions = { path = "../extensions", features = ["runtime"] }
++manifest = { path = "../manifest" }
++galactic = { path = "../galactic" }
++pak = { path = "../pak" }
++input = { path = "../input" }
++render = { path = "../render" }
++ui = { path = "../ui" }
++audio = { path = "../audio" }
++net = { path = "../net" }
++image.workspace = true
++glam.workspace = true
++winit.workspace = true
++gilrs.workspace = true
++anyhow.workspace = true
++ron.workspace = true
++serde.workspace = true
++serde_json.workspace = true
++zstd.workspace = true
++gltf.workspace = true
++ktx2.workspace = true
++wgpu.workspace = true
++resvg = { version = "0.49", default-features = false }
++zune-jpeg = "0.5"
++if-addrs = "0.15.0"
++
++[features]
++vr = []
++dev-post-ops = []
++alloc-count = []
+diff --git a/engine/crates/render/src/bolt.wgsl b/engine/crates/render/src/bolt.wgsl
+index dcd3052e911211b6d9d17d8c22b7afb25d7d7064..bad2281b235100073cb2c6959f674e8d04fcd616 100644
+--- a/engine/crates/render/src/bolt.wgsl
++++ b/engine/crates/render/src/bolt.wgsl
+@@ -29,6 +29,18 @@ fn fs_atmosphere(in: GrassOut) -> @location(0) vec4<f32> {
+     return vec4(rgb * alpha, alpha);
+ }
+ 
++// Stars are untextured. Sparse skies carry a constant UV outside the disc.
++// OURS: soft spot for dense skies. measure: match peak and radial falloff
++// to a calibrated original display capture at the same viewing angle.
++@fragment
++fn fs_star(in: GrassOut) -> @location(0) vec4<f32> {
++    let r2 = dot(in.uv, in.uv);
++    let spot = max(1.0 - r2, 0.0);
++    let gain = select(0.42 * spot * spot * spot, 1.0, in.uv.x > 1.5);
++    let alpha = in.color.a * gain;
++    return vec4<f32>(srgb_to_linear(in.color.rgb) * alpha, alpha);
++}
++
+ @fragment
+ fn fs_bolt_glow(in: GrassOut) -> @location(0) vec4<f32> {
+     let c = bolt_texel(in);
+diff --git a/engine/crates/render/src/capture.rs b/engine/crates/render/src/capture.rs
+index b0bbfbc437af5a4d0b3532d84ca092a9d94e9425..3fbd194ed2ae27132fc1d3ba12788cd59c34b9ab 100644
+--- a/engine/crates/render/src/capture.rs
++++ b/engine/crates/render/src/capture.rs
+@@ -26,7 +26,15 @@ impl Renderer {
+         else {
+             return Err(RenderError::HeadlessOnly);
+         };
+-        let (w, h) = (*width, *height);
++        self.read_texture(texture, *width, *height)
++    }
++
++    fn read_texture(
++        &self,
++        texture: &wgpu::Texture,
++        w: u32,
++        h: u32,
++    ) -> Result<(Vec<u8>, u32, u32), RenderError> {
+         let unpadded = 4 * w;
+         let padded = padded_bytes_per_row(w);
+ 
+@@ -162,3 +170,122 @@ mod tests {
+         assert!(encode_png_rgb(&rgba, 3, 1).is_err());
+     }
+ }
++
++// A single staging buffer is enough: if the previous capture is still in
++// flight, skip this sample. Never wait for video before presenting gameplay.
++#[cfg(target_os = "ios")]
++#[derive(Default)]
++pub(crate) struct PhoneCapture {
++    requested: Vec<(usize, [u32; 4])>,
++    buffer: Option<wgpu::Buffer>,
++    pending: Option<PhoneReadback>,
++}
++
++#[cfg(target_os = "ios")]
++struct PhoneReadback {
++    views: Vec<(usize, [u32; 4])>,
++    bgra: bool,
++    done: std::sync::mpsc::Receiver<bool>,
++}
++
++#[cfg(target_os = "ios")]
++impl Renderer {
++    pub fn request_phone_frame(&mut self, views: Vec<(usize, [u32; 4])>) {
++        self.phone_capture.requested = views;
++    }
++
++    pub(crate) fn copy_phone_frame(&mut self, texture: &wgpu::Texture) {
++        let capture = &mut self.phone_capture;
++        let views = std::mem::take(&mut capture.requested);
++        if views.is_empty()
++            || capture.pending.is_some()
++            || !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
++            || views.iter().any(|(_, [x, y, w, h])| {
++                *w == 0
++                    || *h == 0
++                    || x.saturating_add(*w) > texture.width()
++                    || y.saturating_add(*h) > texture.height()
++            })
++        {
++            return;
++        }
++        let size = views
++            .iter()
++            .map(|(_, [_, _, w, h])| u64::from(padded_bytes_per_row(*w)) * u64::from(*h))
++            .sum::<u64>();
++        if capture.buffer.as_ref().is_none_or(|b| b.size() < size) {
++            capture.buffer = Some(crate::resources::buffer(
++                &self.device,
++                "Guest views",
++                size,
++                wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++            ));
++        }
++        let buffer = capture.buffer.as_ref().unwrap();
++        let mut encoder = self.device.create_command_encoder(&Default::default());
++        let mut offset = 0;
++        for &(_, [x, y, width, height]) in &views {
++            let stride = padded_bytes_per_row(width);
++            encoder.copy_texture_to_buffer(
++                wgpu::TexelCopyTextureInfo {
++                    texture,
++                    mip_level: 0,
++                    origin: wgpu::Origin3d { x, y, z: 0 },
++                    aspect: wgpu::TextureAspect::All,
++                },
++                wgpu::TexelCopyBufferInfo {
++                    buffer,
++                    layout: wgpu::TexelCopyBufferLayout {
++                        offset,
++                        bytes_per_row: Some(stride),
++                        rows_per_image: None,
++                    },
++                },
++                wgpu::Extent3d {
++                    width,
++                    height,
++                    depth_or_array_layers: 1,
++                },
++            );
++            offset += u64::from(stride) * u64::from(height);
++        }
++        self.queue.submit([encoder.finish()]);
++        let (tx, done) = std::sync::mpsc::channel();
++        buffer
++            .slice(..)
++            .map_async(wgpu::MapMode::Read, move |result| {
++                let _ = tx.send(result.is_ok());
++            });
++        let bgra = matches!(
++            texture.format(),
++            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
++        );
++        capture.pending = Some(PhoneReadback { views, bgra, done });
++    }
++
++    pub fn poll_phone_frame(&mut self, mut receive: impl FnMut(usize, [u32; 4], u32, bool, &[u8])) {
++        let capture = &mut self.phone_capture;
++        let Some(pending) = &capture.pending else {
++            return;
++        };
++        let _ = self.device.poll(wgpu::PollType::Poll);
++        match pending.done.try_recv() {
++            Err(std::sync::mpsc::TryRecvError::Empty) => return,
++            Ok(true) => {
++                let buffer = capture.buffer.as_ref().unwrap();
++                let data = buffer.slice(..).get_mapped_range();
++                let mut offset = 0;
++                for &(seat, rect) in &pending.views {
++                    let stride = padded_bytes_per_row(rect[2]);
++                    let end = offset + (stride * rect[3]) as usize;
++                    receive(seat, rect, stride, pending.bgra, &data[offset..end]);
++                    offset = end;
++                }
++                drop(data);
++                buffer.unmap();
++            }
++            _ => capture.buffer = None,
++        }
++        capture.pending = None;
++    }
++}
+diff --git a/engine/crates/render/src/device.rs b/engine/crates/render/src/device.rs
+index 59c4dd996612c309f76f1312cf5e9149eba8571a..54fe5be24646b460f3abbee7b84949e5a90b1c0a 100644
+--- a/engine/crates/render/src/device.rs
++++ b/engine/crates/render/src/device.rs
+@@ -86,7 +86,33 @@ impl Renderer {
+             .create_surface(window.clone())
+             .map_err(|e| RenderError::Surface(e.to_string()))?;
+         let (adapter, device, queue) = request_device(&instance, Some(&surface))?;
+-        Self::finish_windowed(window, surface, adapter, device, queue, false, turn)
++        let size = window.inner_size();
++        Self::finish_windowed((Some(window), size), surface, adapter, device, queue, false, turn)
++    }
++
++    /// Render into the one Metal layer that UIKit moves between the phone and TV.
++    ///
++    /// # Safety
++    /// The caller retains a CAMetalLayer until the renderer is dropped, serializes
++    /// rendering and submits size changes between frames.
++    #[cfg(target_os = "ios")]
++    pub unsafe fn new_iphone(
++        layer: *mut std::ffi::c_void,
++        width: u32,
++        height: u32,
++    ) -> Result<Self, RenderError> {
++        let turn = GpuTurn::take();
++        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
++            backends: wgpu::Backends::METAL,
++            ..Default::default()
++        });
++        // SAFETY: caller guarantees the CAMetalLayer lifetime above.
++        let surface = unsafe {
++            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
++        }.map_err(|e| RenderError::Surface(e.to_string()))?;
++        let (adapter, device, queue) = request_device(&instance, Some(&surface))?;
++        let size = winit::dpi::PhysicalSize::new(width, height);
++        Self::finish_windowed((None, size), surface, adapter, device, queue, false, turn)
+     }
+ 
+     /// Use a graphics device selected by an external compositor. The desktop
+@@ -98,8 +124,9 @@ impl Renderer {
+         device: wgpu::Device,
+         queue: wgpu::Queue,
+     ) -> Result<Self, RenderError> {
++        let size = window.inner_size();
+         Self::finish_windowed(
+-            window,
++            (Some(window), size),
+             surface,
+             adapter,
+             device,
+@@ -110,7 +137,7 @@ impl Renderer {
+     }
+ 
+     fn finish_windowed(
+-        window: Arc<winit::window::Window>,
++        (window, size): (Option<Arc<winit::window::Window>>, winit::dpi::PhysicalSize<u32>),
+         surface: wgpu::Surface<'static>,
+         adapter: wgpu::Adapter,
+         device: wgpu::Device,
+@@ -140,7 +167,6 @@ impl Renderer {
+             "surface alpha modes {:?} -> {alpha_mode:?}",
+             caps.alpha_modes
+         );
+-        let size = window.inner_size();
+         let no_vsync = std::env::var("OPENBF_NO_VSYNC").ok();
+         let present_mode = pick_present_mode(
+             no_vsync.as_deref().or(unpaced.then_some("1")),
+@@ -181,7 +207,8 @@ impl Renderer {
+         // What a display report needs (#142): the GPU, the backend and the
+         // present mode actually used, and the monitor's refresh rate.
+         let refresh = window
+-            .current_monitor()
++            .as_ref()
++            .and_then(|w| w.current_monitor())
+             .and_then(|m| m.refresh_rate_millihertz())
+             .map_or("unknown".to_string(), |mhz| {
+                 format!("{:.1} Hz", f64::from(mhz) / 1000.0)
+@@ -351,10 +378,13 @@ impl Renderer {
+     /// The window's current inner size (`None` headless).
+     pub(crate) fn window_size(&self) -> Option<(u32, u32)> {
+         match &self.target {
+-            Target::Window { window, .. } => {
+-                let size = window.inner_size();
+-                Some((size.width, size.height))
+-            }
++            Target::Window { window, .. } => Some(window.as_ref().map_or_else(
++                || self.size(),
++                |w| {
++                    let size = w.inner_size();
++                    (size.width, size.height)
++                },
++            )),
+             Target::Headless { .. } => None,
+         }
+     }
+diff --git a/engine/crates/render/src/frame/output.rs b/engine/crates/render/src/frame/output.rs
+index 4ece9a79b495608db7adc082d3ea826490852d39..7383c87d11ee947258965c83c523edf3dc7aff0f 100644
+--- a/engine/crates/render/src/frame/output.rs
++++ b/engine/crates/render/src/frame/output.rs
+@@ -209,6 +209,8 @@ impl Renderer {
+ 
+     pub(super) fn present_window(&mut self, frame: wgpu::SurfaceTexture) {
+         let suboptimal = frame.suboptimal;
++        #[cfg(target_os = "ios")]
++        self.copy_phone_frame(&frame.texture);
+         frame.present();
+         // A frame presented at a stale size: rebuild the surface at the
+         // window's, once the frame is gone (#142). The window is asked
+diff --git a/engine/crates/render/src/frame/submit.rs b/engine/crates/render/src/frame/submit.rs
+index e846da240ba4dfa2f9b0c1abfcad1188483e1e0a..4f642b1128e648151d9ae76f0b40c80fa10917ce 100644
+--- a/engine/crates/render/src/frame/submit.rs
++++ b/engine/crates/render/src/frame/submit.rs
+@@ -153,6 +153,12 @@ impl Renderer {
+     ) -> Result<(), RenderError> {
+         let slot = slot.filter(|_| external.is_none());
+         let first = slot.is_none_or(|s| s.first);
++        // Three and four iPhone seats share a two-by-two grid. Every extra
++        // postprocess here costs a pass for each camera, even on a tiny cell.
++        let grid = cfg!(target_os = "ios") && slot.is_some_and(|s| {
++            let (w, h) = self.size();
++            s.rect[2] <= w / 2 && s.rect[3] <= h / 2
++        });
+         let size = match (external, slot) {
+             (Some(target), _) => target.size().into(),
+             (None, Some(s)) => (s.rect[2], s.rect[3]),
+@@ -205,7 +211,7 @@ impl Renderer {
+         );
+         let aspect = frame_width as f32 / frame_height as f32;
+         let guard = crate::affine::guard(aspect);
+-        let sun_direction = self.lighting.sun_dir.try_normalize();
++        let sun_direction = self.lighting.sun_dir.try_normalize().filter(|_| !grid);
+         let use_sun_shadow = self.sun_shadow.is_some() && sun_direction.is_some();
+         // A small split cell draws the smaller sun map (`sun_shadow::cell_map`).
+         let shadow_cell = slot.is_some_and(|s| crate::sun_shadow::cell_map(s.rect, self.size()));
+@@ -294,7 +300,7 @@ impl Renderer {
+             character_ambient: self.lighting.character_ambient.unwrap_or([0.0; 3]),
+             character_ambient_on: f32::from(u8::from(self.lighting.character_ambient.is_some())),
+             iface_dir: iface_dir(camera).to_array(),
+-            _pad11: 0.0,
++            grid_view: if grid { 1.0 } else { 0.0 },
+             iface_view_proj: iface_view_proj.to_cols_array_2d(),
+         };
+         self.queue
+@@ -358,7 +364,12 @@ impl Renderer {
+         };
+         // The look's draw distance (`look.rs`): fades and far-scene switches
+         // scaled, exactly as authored at 1.
+-        let draw_k = self.look.draw_distance;
++        let draw_k = if grid {
++            self.look.draw_distance.min(0.5)
++        } else {
++            self.look.draw_distance
++        };
++        let half_fov_tan = (camera.fov_y * 0.5).tan();
+         // Foliage past its fade: on a forest map, most of the instances.
+         let shows = |d: &DrawCmd| {
+             ab.foliage_unfiltered
+@@ -398,7 +409,7 @@ impl Renderer {
+         for (i, d) in draws.iter().enumerate() {
+             // Past its switch or its fade (on a forest map, most of the
+             // instances) a draw needs no box, and nothing reads its sort.
+-            if self.cull
++            if (grid && d.layer == DrawLayer::Spec) || self.cull
+                 && (!switched(d) || (self.meshes.get(d.mesh.0 as usize).is_some() && !shows(d)))
+             {
+                 culled += 1;
+@@ -431,6 +442,27 @@ impl Renderer {
+                     &frustum
+                 };
+                 v = v && visible(d, b, view);
++                if grid && v {
++                    if let Some((lo, hi, (near, _))) = b {
++                        // Keep the base heightfield at every distance, but
++                        // stop redrawing distant patches for texture blends.
++                        if d.layer == DrawLayer::TerrainLayer {
++                            v = near * half_fov_tan <= 24.0;
++                        } else if near >= 15.0
++                            && matches!(d.layer, DrawLayer::Opaque | DrawLayer::Mask)
++                            && matches!(
++                                d.light,
++                                LightPath::Lit | LightPath::VertexLit
++                                    | LightPath::Prelit | LightPath::PrelitAdd
++                            )
++                        {
++                            // Subpixel and small rigid detail. Projection
++                            // scales with zoom and actual cell resolution.
++                            let diameter = (hi - lo).length();
++                            v = diameter * height as f32 >= 14.0 * near * half_fov_tan;
++                        }
++                    }
++                }
+                 culled += u32::from(!v);
+             }
+             keep.push(v);
+@@ -713,7 +745,7 @@ impl Renderer {
+             .collect();
+         // The skinned specular passes (queue SPEC2), in submission order —
+         // none without a table, as the world's.
+-        let skin_spec: Vec<usize> = match self.spec_bg {
++        let skin_spec: Vec<usize> = match self.spec_bg.as_ref().filter(|_| !grid) {
+             Some(_) => (0..skinned.len())
+                 .filter(|&i| skinned[i].layer == DrawLayer::Spec)
+                 .collect(),
+@@ -846,23 +878,23 @@ impl Renderer {
+ 
+         // BF2's terrain light pass (`terrain_light.rs`): its parameters and
+         // the frame's copy, before the frame is acquired.
+-        let terrain_light = self.terrain_light_wanted();
++        let terrain_light = !grid && self.terrain_light_wanted();
+         if terrain_light {
+             self.prepare_terrain_light(width, height);
+         }
+ 
+         // The DomeInfo frame filter (`filter.rs`): its parameters and copy.
+-        let bloom = self.prepare_bloom(width, height);
+-        let particle_blur = !bolts.blur_runs.is_empty() && !ab.skips("bolts+particles");
++        let bloom = !grid && self.prepare_bloom(width, height);
++        let particle_blur = !grid && !bolts.blur_runs.is_empty() && !ab.skips("bolts+particles");
+         if particle_blur {
+             self.particle_blur
+                 .prepare(&self.device, self.format, [width, height]);
+         }
+-        let filter = self.filter_wanted();
++        let filter = !grid && self.filter_wanted();
+         if filter {
+             self.prepare_filter(width, height);
+         }
+-        let softness = self.softness_wanted();
++        let softness = !grid && self.softness_wanted();
+         if softness {
+             self.prepare_softness(width, height);
+         }
+diff --git a/engine/crates/render/src/hud.rs b/engine/crates/render/src/hud.rs
+index 81cc427ac2bbfb340e3adfccf8fb1cea3db05a2f..0eee099e602ec355b8d30a7fe6ec62d5e72c7126 100644
+--- a/engine/crates/render/src/hud.rs
++++ b/engine/crates/render/src/hud.rs
+@@ -574,6 +574,9 @@ impl HudPass {
+         pass.set_vertex_buffer(0, vbuf.slice(..));
+         pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+         let total = indices.len() as u32;
++        // Consecutive glyphs and sprites often differ only in atlas page.
++        let mut pipeline = None;
++        let mut texture = None;
+         for b in batches {
+             let end = b.first.saturating_add(b.count);
+             if b.count == 0 || end > total {
+@@ -586,12 +589,19 @@ impl HudPass {
+             let distance = b
+                 .texture
+                 .is_some_and(|t| self.distance_textures.contains(&t));
+-            pass.set_pipeline(if distance {
+-                &self.distance_pipelines[usize::from(b.additive)]
+-            } else {
+-                &self.pipelines[usize::from(b.depth)][usize::from(b.additive)]
+-            });
+-            pass.set_bind_group(1, bg, &[]);
++            let key = (distance, b.depth, b.additive);
++            if pipeline != Some(key) {
++                pass.set_pipeline(if distance {
++                    &self.distance_pipelines[usize::from(b.additive)]
++                } else {
++                    &self.pipelines[usize::from(b.depth)][usize::from(b.additive)]
++                });
++                pipeline = Some(key);
++            }
++            if texture != Some(b.texture) {
++                pass.set_bind_group(1, bg, &[]);
++                texture = Some(b.texture);
++            }
+             pass.draw_indexed(b.first..end, 0, 0..1);
+         }
+     }
+diff --git a/engine/crates/render/src/lib.rs b/engine/crates/render/src/lib.rs
+index 15c2bb816e9abff923a8f57debe979491ef3cce9..b7628cc2b03190b2b8a7dda82d190d12c45872c7 100644
+--- a/engine/crates/render/src/lib.rs
++++ b/engine/crates/render/src/lib.rs
+@@ -258,7 +258,7 @@ struct Globals {
+     character_ambient_on: f32,
+     /// [`IFACE_DIR_CAMERA`] in the world, for [`LightPath::Iface`] draws.
+     iface_dir: [f32; 3],
+-    _pad11: f32,
++    grid_view: f32,
+     iface_view_proj: [[f32; 4]; 4],
+ }
+ 
+@@ -281,8 +281,8 @@ enum Target {
+     Window {
+         surface: wgpu::Surface<'static>,
+         config: wgpu::SurfaceConfiguration,
+-        /// Read for its size when the surface goes out of date.
+-        window: Arc<winit::window::Window>,
++        /// Desktop owns a window. UIKit supplies the drawable size on each frame.
++        window: Option<Arc<winit::window::Window>>,
+     },
+     Headless {
+         texture: wgpu::Texture,
+@@ -296,6 +296,8 @@ pub struct Renderer {
+     device: Arc<wgpu::Device>,
+     queue: Arc<wgpu::Queue>,
+     target: Target,
++    #[cfg(target_os = "ios")]
++    phone_capture: capture::PhoneCapture,
+     capture_flat: bool,
+     flat_frame: Option<FrameTarget>,
+     /// Color format of the render target (surface or headless texture).
+diff --git a/engine/crates/render/src/pipelines.rs b/engine/crates/render/src/pipelines.rs
+index 46eafe9dbf2d0c2256440a211e9dccb14b64729c..07c2c67d006cd14d6389e1325c9c74f31eb9eb34 100644
+--- a/engine/crates/render/src/pipelines.rs
++++ b/engine/crates/render/src/pipelines.rs
+@@ -546,12 +546,12 @@ impl Renderer {
+             ..PipelineDesc::world("atmosphere pipeline", &pipeline_layout, &grass_vb)
+         }
+         .build(&device, &bolt_shader, format);
+-        // The star field (`stars.rs`): the bolt glow's ADDITIVE shader
++        // The star field (`stars.rs`): dedicated additive shader
+         // (the draw's GS ALPHA is 0x48, `analysis/re-stars.md` §3) over the
+         // sky pass's state — no depth test or write.
+         let star_pipeline = PipelineDesc {
+             vs: "vs_grass",
+-            fs: "fs_bolt_glow",
++            fs: "fs_star",
+             blend: Some(additive),
+             depth_write: false,
+             depth_compare: Some(wgpu::CompareFunction::Always),
+@@ -792,6 +792,8 @@ impl Renderer {
+             device: Arc::new(device),
+             queue: Arc::new(queue),
+             target,
++            #[cfg(target_os = "ios")]
++            phone_capture: Default::default(),
+             capture_flat: false,
+             flat_frame: None,
+             depth_view,
+diff --git a/engine/crates/render/src/shader.wgsl b/engine/crates/render/src/shader.wgsl
+index 8be98d1d172beb5f3b62dc568443f2a1d8053426..6d28a4e17ce2976b15ace1237c61f724a641c40d 100644
+--- a/engine/crates/render/src/shader.wgsl
++++ b/engine/crates/render/src/shader.wgsl
+@@ -79,7 +79,7 @@ struct Globals {
+     character_ambient: vec3<f32>, character_ambient_on: f32,
+     // `render::IFACE_DIR_CAMERA` in the world (travel direction), for
+     // LIGHT_IFACE draws.
+-    iface_dir: vec3<f32>, _pad11: f32,
++    iface_dir: vec3<f32>, grid_view: f32,
+     iface_view_proj: mat4x4<f32>,
+ };
+ 
+@@ -618,7 +618,7 @@ fn vertex_lighting(in: VsOut, lights: vec4<u32>) -> vec3<f32> {
+         default: {
+             // A PC bump draw lights its directional terms per pixel
+             // (`bump_lit`); only the point sum stays per vertex.
+-            if material.bump.x > 0.5 {
++            if material.bump.x > 0.5 && globals.grid_view < 0.5 {
+                 return local;
+             }
+             return min(
+@@ -736,6 +736,14 @@ fn emission_gain(texel_alpha: f32, in: VsOut) -> f32 {
+ fn shade_unfogged(in: VsOut) -> vec4<f32> {
+     let uv = material_uv(in.uv);
+     var texel = textureSample(t_color, s_color, uv);
++    // Quarter-screen iPhone views use one albedo lookup and vertex lighting.
++    // Approximate display-space modulation by squaring the light multiplier
++    // in linear space. Keep the coverage used by cutout and blended draws.
++    if globals.grid_view > 0.5 && (vertex_lit_path(in.light) || in.light == LIGHT_TERRAIN) {
++        let light = select(max(in.lighting, vec3<f32>(0.0)),
++            in.color.rgb * (255.0 / 128.0), in.light == LIGHT_TERRAIN);
++        return vec4<f32>(min(texel.rgb * light * light, vec3<f32>(1.0)), texel.a * in.color.a);
++    }
+     if in.light == LIGHT_TERRAIN {
+         let display = textureSample(t_color_display, s_color, uv);
+         texel = vec4<f32>(srgb_to_linear(display.rgb), display.a);
+@@ -813,6 +821,10 @@ fn apply_fog(color: vec3<f32>, depth: f32) -> vec3<f32> {
+     if globals.fog_on < 0.5 {
+         return color;
+     }
++    if globals.grid_view > 0.5 {
++        let range = max(globals.fog_far - globals.fog_near, 1e-3);
++        return mix(color, globals.fog_color, clamp((depth - globals.fog_near) / range, 0.0, 1.0));
++    }
+     let a = fog_amount(depth);
+     if a <= 0.0 {
+         return color;
+diff --git a/engine/crates/render/src/stars.rs b/engine/crates/render/src/stars.rs
+index d93029ea72a05b5380339cb4678a486314382b43..1af1571f9af062249b716815054031f37230e99d 100644
+--- a/engine/crates/render/src/stars.rs
++++ b/engine/crates/render/src/stars.rs
+@@ -25,7 +25,7 @@
+ //! - BF2's `EnableBottom`: every cell drawn again mirrored under the horizon.
+ //!
+ //! `StarTexture` is authored (`fx_star`); the draw (PRIM 0x48, no texture bit)
+-//! does not use it.
++//! does not use it. Dense BF2 skies use a soft display profile below.
+ 
+ use crate::grass::GrassVertex;
+ use crate::{Camera, Renderer};
+@@ -225,6 +225,9 @@ pub(crate) fn build(state: &StarState, camera: &Camera, t: f32, out: &mut Vec<Gr
+     let h = half_size(camera.fov_y) * RADIUS;
+     let (r, u) = (right * h, up * h);
+     let c = f.color.map(|v| v as f32 / 255.0);
++    // The packed BF2 space and galaxy skies have 8k and 20k stars per
++    // hemisphere. Keep the sparse ground skies on the original square path.
++    let soft = f.enable_bottom && f.count >= 8000;
+     let mut alpha = Vec::new();
+     for range in &state.cells {
+         let cell = &state.stars[range.clone()];
+@@ -238,14 +241,24 @@ pub(crate) fn build(state: &StarState, camera: &Camera, t: f32, out: &mut Vec<Gr
+             ];
+             let mut quad = |dir: Vec3| {
+                 let p = camera.position + dir * RADIUS;
+-                let v = |q: Vec3| GrassVertex {
++                // Perspective divides by forward depth, not radial distance.
++                // Compensate separately for each hemisphere, including in a bank.
++                let scale = if soft { dir.dot(fwd).max(0.0) } else { 1.0 };
++                if scale == 0.0 {
++                    return;
++                }
++                let (r, u) = (r * scale, u * scale);
++                let v = |q: Vec3, uv| GrassVertex {
+                     position: q.to_array(),
+-                    uv: [0.5, 0.5],
++                    uv: if soft { uv } else { [2.0; 2] },
+                     color,
+                     up: 0.0,
+                 };
+-                let (a, b, cc, d) = (p - r - u, p + r - u, p + r + u, p - r + u);
+-                out.extend_from_slice(&[v(a), v(b), v(cc), v(a), v(cc), v(d)]);
++                let a = v(p - r - u, [-1.0, -1.0]);
++                let b = v(p + r - u, [1.0, -1.0]);
++                let c = v(p + r + u, [1.0, 1.0]);
++                let d = v(p - r + u, [-1.0, 1.0]);
++                out.extend_from_slice(&[a, b, c, a, c, d]);
+             };
+             quad(s.dir);
+             if f.enable_bottom {
+@@ -376,6 +389,46 @@ mod tests {
+         assert_eq!(h, again);
+     }
+ 
++    #[test]
++    fn dense_skies_keep_constant_projected_width() {
++        for count in [8000, 20000] {
++            let field = StarField {
++                count,
++                enable_bottom: true,
++                ..rhn2()
++            };
++            let state = StarState {
++                field: Some(field),
++                stars: vec![
++                    Star {
++                        dir: -Vec3::Z,
++                        rgb: [255; 3],
++                    },
++                    Star {
++                        dir: Vec3::new(0.8, 0.0, -0.6),
++                        rgb: [255; 3],
++                    },
++                ],
++                cells: vec![0..2],
++                ..Default::default()
++            };
++            let mut out = Vec::new();
++            let camera = Camera::default();
++            build(&state, &camera, 0.0, &mut out);
++            assert_eq!(out.len(), 24);
++            for quad in out.chunks_exact(6) {
++                let project = |i: usize| {
++                    camera
++                        .view_proj(1.0)
++                        .project_point3(Vec3::from_array(quad[i].position))
++                };
++                assert!((project(1).x - project(0).x - 2.0 / 192.0).abs() < 1e-6);
++                assert_eq!(quad[0].uv, [-1.0, -1.0]);
++                assert_eq!(quad[2].uv, [1.0, 1.0]);
++            }
++        }
++    }
++
+     #[test]
+     fn a_star_is_a_192th_of_the_height_and_bottom_doubles_the_quads() {
+         let fov = 50f32.to_radians();
+@@ -398,6 +451,7 @@ mod tests {
+         state.field.as_mut().unwrap().enable_bottom = true;
+         build(&state, &Camera::default(), 0.0, &mut out);
+         assert_eq!(out.len(), state.stars.len() * 12);
++        assert!(out.iter().all(|v| v.uv == [2.0; 2]));
+         assert!(out.iter().any(|v| v.position[1] < -1.0));
+     }
+ }
+diff --git a/engine/crates/ui/src/overlay.rs b/engine/crates/ui/src/overlay.rs
+index 6cdbb8e16d08f0b3573bfb058940586e59694930..bf82fe57c0f2fbb7d3ee0cd369bbb050fffe539f 100644
+--- a/engine/crates/ui/src/overlay.rs
++++ b/engine/crates/ui/src/overlay.rs
+@@ -295,6 +295,33 @@ impl EguiOverlay {
+         self.controller_pointer = sample;
+     }
+ 
++    /// A UIKit frame has no winit window. Drive the same menus once, in game pixels.
++    pub fn begin_surface(
++        &mut self,
++        window: Option<&Window>,
++        (width, height): (u32, u32),
++        ui: impl FnMut(&egui::Context),
++    ) -> FramePaint {
++        if let Some(window) = window {
++            return self.begin(window, ui);
++        }
++        let mut raw = egui::RawInput {
++            screen_rect: Some(egui::Rect::from_min_size(
++                egui::Pos2::ZERO,
++                egui::vec2(width as f32, height as f32),
++            )),
++            predicted_dt: 1.0 / 30.0,
++            ..Default::default()
++        };
++        update_controller_pointer(&mut raw, self.controller_pointer, &mut self.controller_pressed, 1.0);
++        let out = self.ctx.run(raw, ui);
++        FramePaint {
++            prims: self.ctx.tessellate(out.shapes, out.pixels_per_point),
++            textures: out.textures_delta,
++            pixels_per_point: out.pixels_per_point,
++        }
++    }
++
+     /// Run the UI closure for this frame and tessellate.
+     pub fn begin(&mut self, window: &Window, ui: impl FnMut(&egui::Context)) -> FramePaint {
+         let Some(state) = self.state.as_mut() else {

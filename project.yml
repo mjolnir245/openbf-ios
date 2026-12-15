@@ -1,0 +1,105 @@
+name: OpenBF-iOS
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "27.0"
+  groupSortPosition: top
+configFiles:
+  Debug: Build.xcconfig
+  Release: Build.xcconfig
+settings:
+  base:
+    SDKROOT: iphoneos
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    ONLY_ACTIVE_ARCH: YES
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_STRICT_CONCURRENCY: minimal
+    GENERATE_INFOPLIST_FILE: YES
+    CODE_SIGN_STYLE: Automatic
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+targets:
+  Battlefront:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: .build/Mobile/openbf.pak
+        buildPhase: resources
+      - path: .build/Mobile/THIRD_PARTY_LICENSES.txt
+        buildPhase: resources
+      - path: OpenBF-LICENSE.txt
+        buildPhase: resources
+      - path: .build/Branding/AppIcon.icon
+        type: file
+        buildPhase: resources
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        PRODUCT_BUNDLE_IDENTIFIER: $(MOBILE_APP_ID)
+        CURRENT_PROJECT_VERSION: 6
+        INFOPLIST_FILE: Network.plist
+        MARKETING_VERSION: 1.0
+        INFOPLIST_KEY_CFBundleDisplayName: OpenBF Mobile
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.action-games
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        SWIFT_OBJC_BRIDGING_HEADER: App/Engine.h
+        "RUST_TARGET[sdk=iphoneos*]": aarch64-apple-ios
+        "RUST_TARGET[sdk=iphonesimulator*]": aarch64-apple-ios-sim
+        LIBRARY_SEARCH_PATHS: '$(inherited) "$(SRCROOT)/.build/cargo/$(RUST_TARGET)/release"'
+        OTHER_LDFLAGS: $(inherited) -lopenbf_ios -liconv -lc++ -framework Metal -framework QuartzCore -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework CoreGraphics
+        DEAD_CODE_STRIPPING: YES
+        ENABLE_DEBUG_DYLIB: NO
+    preBuildScripts:
+      - name: Build OpenBF and prepare local resources
+        basedOnDependencyAnalysis: false
+        shell: /bin/bash
+        script: |
+          set -e
+          bash "$SRCROOT/Scripts/prepare.sh"
+          bash "$SRCROOT/Scripts/build-engine.sh" "$PLATFORM_NAME"
+    scheme:
+      gatherCoverageData: false
+      testTargets:
+        - ControlTests
+        - BattlefrontUITests
+      environmentVariables:
+        - variable: RUST_BACKTRACE
+          value: "1"
+          isEnabled: true
+  ControlTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - ControlTests
+      - App/TouchControllerView.swift
+      - App/Controls.swift
+      - App/Gamepad.swift
+      - App/ControllerArt.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.openbf.battlefront2.controltests
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Engine.h
+    scheme:
+      testTargets: [ControlTests]
+  BattlefrontUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: Battlefront
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.openbf.battlefront2.uitests
+        TEST_TARGET_NAME: Battlefront
+        TARGETED_DEVICE_FAMILY: "1"

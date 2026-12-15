@@ -1,0 +1,13 @@
+{
+  "fill": { "automatic-gradient": "extended-srgb:0.055,0.105,0.173,1.000" },
+  "groups": [{
+    "layers": [{
+      "image-name": "Badge.svg",
+      "name": "Panels",
+      "glass": false,
+      "position": { "scale": 3.5, "translation-in-points": [0, 0] }
+    }],
+    "shadow": { "kind": "neutral", "opacity": 0.5 }
+  }],
+  "supported-platforms": { "squares": ["iOS"] }
+}

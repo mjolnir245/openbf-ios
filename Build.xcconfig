@@ -1,0 +1,2 @@
+// Keep the developer account and profile selection local to this Mac.
+#include? ".build/device.xcconfig"
